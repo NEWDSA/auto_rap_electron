@@ -30,6 +30,15 @@
               v-model="config.apiUrl"
               placeholder="请输入自定义API地址，如：https://api.deepseek.com/v1/chat/completions"
             />
+            <div class="field-tip">
+              只填到域名或 /v1 也可以，会自动补全 /chat/completions（Claude 格式补 /messages）
+            </div>
+          </el-form-item>
+          <el-form-item v-if="config.provider === 'custom'" label="模型">
+            <el-input
+              v-model="config.model"
+              placeholder="请输入模型标识，如：gpt-4o、deepseek-chat、qwen-max"
+            />
           </el-form-item>
           <el-form-item v-if="config.provider" label="API Key">
             <el-input
@@ -39,25 +48,29 @@
               show-password
             />
           </el-form-item>
-          <el-form-item v-if="config.provider === 'openai'" label="模型">
-            <el-select v-model="config.model" placeholder="选择模型">
-              <el-option label="GPT-4" value="gpt-4" />
-              <el-option label="GPT-4 Turbo" value="gpt-4-turbo-preview" />
-              <el-option label="GPT-3.5 Turbo" value="gpt-3.5-turbo" />
-            </el-select>
-          </el-form-item>
-          <el-form-item v-if="config.provider === 'deepseek'" label="模型">
-            <el-select v-model="config.model" placeholder="选择模型">
-              <el-option label="DeepSeek Chat" value="deepseek-chat" />
-              <el-option label="DeepSeek Coder" value="deepseek-coder" />
-            </el-select>
-          </el-form-item>
-          <el-form-item v-if="config.provider === 'zhipu'" label="模型">
-            <el-select v-model="config.model" placeholder="选择模型">
-              <el-option label="GLM-4" value="glm-4" />
-              <el-option label="GLM-4V" value="glm-4v" />
-              <el-option label="GLM-3 Turbo" value="glm-3-turbo" />
-            </el-select>
+          <el-form-item v-if="config.provider && config.provider !== 'custom'" label="模型">
+            <div class="model-field">
+              <el-select
+                v-model="config.model"
+                class="model-select"
+                filterable
+                allow-create
+                default-first-option
+                :loading="loadingModels"
+                :placeholder="modelPlaceholder"
+              >
+                <el-option v-for="item in modelOptions" :key="item" :label="item" :value="item" />
+              </el-select>
+              <el-button
+                link
+                type="primary"
+                :loading="loadingModels"
+                :disabled="!supportsModelList"
+                @click="loadModelList(false)"
+              >
+                {{ supportsModelList ? '刷新模型列表' : '手动输入' }}
+              </el-button>
+            </div>
           </el-form-item>
           <el-form-item>
             <el-button type="primary" @click="saveConfig">保存配置</el-button>
@@ -176,7 +189,7 @@
   const config = ref<AIConfig>({
     provider: '',
     apiKey: '',
-    model: 'gpt-3.5-turbo',
+    model: '',
   })
 
   const messages = ref<Message[]>([])
@@ -226,9 +239,104 @@
     )
   }
 
+  // 各服务商的模型列表接口（Electron 已关闭 webSecurity，可直接请求）
+  const modelListApis: Record<
+    string,
+    { url: string; headers: (apiKey: string) => Record<string, string> }
+  > = {
+    openai: {
+      url: 'https://api.openai.com/v1/models',
+      headers: apiKey => ({ Authorization: `Bearer ${apiKey}` }),
+    },
+    claude: {
+      url: 'https://api.anthropic.com/v1/models',
+      headers: apiKey => ({
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      }),
+    },
+    deepseek: {
+      url: 'https://api.deepseek.com/models',
+      headers: apiKey => ({ Authorization: `Bearer ${apiKey}` }),
+    },
+    zhipu: {
+      url: 'https://open.bigmodel.cn/api/paas/v4/models',
+      headers: apiKey => ({ Authorization: `Bearer ${apiKey}` }),
+    },
+    qwen: {
+      url: 'https://dashscope.aliyuncs.com/compatible-mode/v1/models',
+      headers: apiKey => ({ Authorization: `Bearer ${apiKey}` }),
+    },
+  }
+
+  const modelOptions = ref<string[]>([])
+  const loadingModels = ref(false)
+
+  const supportsModelList = computed(() => !!modelListApis[config.value.provider])
+
+  const modelPlaceholder = computed(() =>
+    supportsModelList.value ? '选择模型，或点击右侧刷新获取最新列表' : '请输入模型标识'
+  )
+
+  // 过滤掉非对话类模型（embedding、语音、图像等）
+  const isChatModel = (id: string) =>
+    !/embedding|whisper|tts|dall-e|moderation|-image|audio|realtime|transcribe|rerank/i.test(id)
+
+  // 解析各家模型列表响应
+  const parseModelList = (data: any): string[] => {
+    const list = Array.isArray(data?.data?.data)
+      ? data.data.data
+      : Array.isArray(data?.data)
+        ? data.data
+        : Array.isArray(data?.models)
+          ? data.models
+          : []
+
+    return list
+      .map((item: any) =>
+        typeof item === 'string' ? item : item?.id || item?.name || item?.model || ''
+      )
+      .filter((id: string) => typeof id === 'string' && id.length > 0 && isChatModel(id))
+  }
+
+  // 拉取模型列表，silent 为 true 时不弹失败提示
+  const loadModelList = async (silent = true) => {
+    const provider = config.value.provider
+    const api = modelListApis[provider]
+    if (!api) return
+
+    if (!config.value.apiKey) {
+      if (!silent) ElMessage.warning('请先填写 API Key')
+      return
+    }
+
+    loadingModels.value = true
+    try {
+      const response = await fetch(api.url, { headers: api.headers(config.value.apiKey) })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+
+      const models = parseModelList(await response.json())
+      if (!models.length) throw new Error('接口未返回模型')
+
+      modelOptions.value = models
+      // 当前模型为空时自动选中第一个可用模型
+      if (!config.value.model) {
+        config.value.model = models[0]
+      }
+    } catch (error: any) {
+      console.error('获取模型列表失败:', error)
+      if (!silent) {
+        ElMessage.warning(`获取模型列表失败，可手动输入模型名（${error.message}）`)
+      }
+    } finally {
+      loadingModels.value = false
+    }
+  }
+
   // 处理提供商变化
   const onProviderChange = (provider: string) => {
-    // 预设常用AI服务的API URL和默认模型
+    // 预设常用AI服务的API URL，模型由服务商接口动态获取
     const presetConfigs: Record<string, { url: string; model: string }> = {
       deepseek: {
         url: 'https://api.deepseek.com/v1/chat/completions',
@@ -240,22 +348,39 @@
       },
       openai: {
         url: '',
-        model: 'gpt-3.5-turbo',
+        model: '',
       },
       claude: {
         url: '',
-        model: 'claude-3-haiku-20240307',
+        model: '',
+      },
+      qwen: {
+        url: '',
+        model: '',
+      },
+      wenxin: {
+        url: '',
+        model: '',
       },
     }
+
+    modelOptions.value = []
 
     if (presetConfigs[provider]) {
       config.value.apiUrl = presetConfigs[provider].url
       config.value.model = presetConfigs[provider].model
-    } else if (provider !== 'custom') {
+    } else if (provider === 'custom') {
+      // 自定义 AI：清空模型，由用户自行填写
+      config.value.apiUrl = ''
+      config.value.model = ''
+    } else {
       // 其他内置提供商清除自定义URL
       config.value.apiUrl = ''
       config.value.model = ''
     }
+
+    // 已填 Key 时自动拉取最新模型列表
+    loadModelList(true)
   }
 
   // 加载配置
@@ -272,6 +397,8 @@
 
       if (savedConfig) {
         config.value = savedConfig
+        // 打开配置时同步最新模型列表
+        loadModelList(true)
       }
     } catch (error) {
       console.error('加载 AI 配置失败:', error)
@@ -283,6 +410,11 @@
     try {
       if (!config.value.provider || !config.value.apiKey) {
         ElMessage.warning('请填写完整的配置信息')
+        return
+      }
+
+      if (config.value.provider === 'custom' && !config.value.model?.trim()) {
+        ElMessage.warning('请填写自定义 AI 的模型标识')
         return
       }
 
@@ -427,6 +559,18 @@
 
   .ai-config-section {
     @apply p-6;
+
+    .model-field {
+      @apply flex items-center w-full gap-2;
+
+      .model-select {
+        @apply flex-1;
+      }
+    }
+
+    .field-tip {
+      @apply text-xs text-gray-500 mt-1;
+    }
   }
 
   .chat-section {
