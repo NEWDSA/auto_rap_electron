@@ -79,7 +79,7 @@ export class AIService {
           Authorization: `Bearer ${this.config.apiKey}`,
         },
         body: JSON.stringify({
-          model: this.config.model || 'gpt-3.5-turbo',
+          model: this.config.model || 'gpt-4o-mini',
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt },
@@ -117,7 +117,7 @@ export class AIService {
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify({
-          model: this.config.model || 'claude-3-haiku-20240307',
+          model: this.config.model || 'claude-3-5-haiku-latest',
           messages: [{ role: 'user', content: `${systemPrompt}\n\n${userPrompt}` }],
           max_tokens: 2000,
         }),
@@ -154,7 +154,7 @@ export class AIService {
           Authorization: `Bearer ${this.config.apiKey}`,
         },
         body: JSON.stringify({
-          model: 'qwen-turbo',
+          model: this.config.model || 'qwen-turbo',
           input: {
             messages: [
               { role: 'system', content: systemPrompt },
@@ -263,11 +263,21 @@ export class AIService {
    * 调用自定义模型
    */
   private async callCustomModel(systemPrompt: string, userPrompt: string): Promise<string> {
-    if (!this.config.customModel) {
-      throw new Error('自定义模型配置缺失')
+    // 未提供自定义模型配置时，默认按 OpenAI 兼容格式请求
+    const customModel = this.config.customModel || {
+      id: 'custom',
+      name: 'custom',
+      requestFormat: 'openai' as const,
     }
 
-    const { customModel, apiUrl } = this.config
+    const { apiUrl } = this.config
+
+    if (!apiUrl) {
+      throw new Error('请先配置自定义 API 地址')
+    }
+
+    // 允许只填写域名或 /v1 前缀，自动补全对话接口路径
+    const requestUrl = this.normalizeApiUrl(apiUrl, customModel.requestFormat)
 
     try {
       let requestBody: any
@@ -334,7 +344,7 @@ export class AIService {
       }
 
       // 发送请求
-      const response = await fetch(apiUrl!, {
+      const response = await fetch(requestUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify(requestBody),
@@ -342,6 +352,11 @@ export class AIService {
 
       if (!response.ok) {
         const error = await response.text()
+        if (response.status === 404 || response.status === 405) {
+          throw new Error(
+            `API 调用失败: ${response.status} - 地址可能不是对话接口，当前请求 ${requestUrl}。请确认 API URL，OpenAI 兼容格式一般为 https://域名/v1/chat/completions`
+          )
+        }
         throw new Error(`API 调用失败: ${response.status} - ${error}`)
       }
 
@@ -372,6 +387,43 @@ export class AIService {
       console.error('自定义模型 API 错误:', error)
       throw new Error(`自定义模型调用失败: ${error.message}`)
     }
+  }
+
+  /**
+   * 规范化 API 地址：允许用户只填写域名或 /v1 前缀，自动补全对话接口路径
+   * 例：https://api.deepseek.com → https://api.deepseek.com/v1/chat/completions
+   *     https://api.deepseek.com/v1 → https://api.deepseek.com/v1/chat/completions
+   */
+  private normalizeApiUrl(apiUrl: string, requestFormat: string): string {
+    const url = apiUrl.trim().replace(/\/+$/, '')
+
+    // 已经是具体接口，直接使用
+    if (/\/(chat\/completions|completions|messages|responses)$/i.test(url)) {
+      return url
+    }
+
+    let path = ''
+    try {
+      path = new URL(url).pathname
+    } catch {
+      return url
+    }
+
+    const segments = path.split('/').filter(Boolean)
+    const suffix = requestFormat === 'claude' ? '/messages' : '/chat/completions'
+
+    // 只有域名：补全 /v1 + 接口路径
+    if (segments.length === 0) {
+      return `${url}/v1${suffix}`
+    }
+
+    // 以版本号结尾（/v1、/v2...）：仅补全接口路径
+    if (/^v\d+$/i.test(segments[segments.length - 1])) {
+      return `${url}${suffix}`
+    }
+
+    // 其他自定义路径视为完整端点，不做改动
+    return url
   }
 
   /**
