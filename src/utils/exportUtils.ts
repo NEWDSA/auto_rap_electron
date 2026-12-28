@@ -1,10 +1,8 @@
 import ExcelJS from 'exceljs'
 import { saveAs } from 'file-saver'
 import Papa from 'papaparse'
-import { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, BorderStyle } from 'docx'
+import { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell } from 'docx'
 import { jsPDF } from 'jspdf'
-// 正确导入和使用jspdf-autotable
-import autoTable from 'jspdf-autotable'
 import html2canvas from 'html2canvas'
 
 export interface ExportOptions {
@@ -378,16 +376,22 @@ export class ExportUtils {
             // 转换Blob为ArrayBuffer
             const arrayBuffer = await output.arrayBuffer()
             // 发送到主进程进行保存
-            await window.electronAPI.invoke('fs:writeFile', filePath, arrayBuffer, {
+            const writeResult = await window.electronAPI.invoke('fs:writeFile', filePath, arrayBuffer, {
               encoding: 'binary',
             })
+            if (writeResult && writeResult.success === false) {
+              throw new Error('写入文件失败: ' + (writeResult.error || '未知错误'))
+            }
           } else {
             throw new Error('浏览器环境中，输出应为Blob类型')
           }
         }
         // 在Node环境中，output应该是Buffer
         else {
-          await window.electronAPI.invoke('fs:writeFile', filePath, output, { encoding: 'binary' })
+          const writeResult = await window.electronAPI.invoke('fs:writeFile', filePath, output, { encoding: 'binary' })
+          if (writeResult && writeResult.success === false) {
+            throw new Error('写入文件失败: ' + (writeResult.error || '未知错误'))
+          }
         }
 
         return { success: true }

@@ -9,7 +9,6 @@ import './styles/tailwind.css'
 import './styles/index.css'
 import { initializeIpcHandlers } from './utils/ipcHandlers'
 import { nodeManager } from './utils/node-manager'
-import { licenseService } from './services/license-service'
 import { vLicense, vFeature } from './directives/license'
 
 // 初始化IPC处理程序

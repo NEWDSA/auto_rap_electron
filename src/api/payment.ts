@@ -30,6 +30,10 @@ export const PaymentApi = {
   // Check download permission (or just use getUserInfo)
   checkDownloadAuth: () => api.get('/download/authorize'),
 
+  // Exchange Supabase session token for backend auth token
+  supabaseExchange: (accessToken: string) =>
+    api.post('/auth/supabase-exchange', { access_token: accessToken }),
+
   // Download file
   downloadFile: () => api.get('/download/file', { responseType: 'blob' }),
 }

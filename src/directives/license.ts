@@ -4,9 +4,7 @@ import { licenseService } from '@/services/license-service'
 
 // 许可证检查指令
 export const vLicense: Directive = {
-  mounted(el, binding) {
-    const { value } = binding
-
+  mounted(el) {
     // 如果没有许可证，禁用元素
     const checkLicense = () => {
       const licenseStatus = licenseService.getLicenseStatus()

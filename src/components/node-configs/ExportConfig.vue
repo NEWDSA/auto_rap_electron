@@ -153,7 +153,6 @@
 </template>
 
 <script setup lang="ts">
-  import { ref } from 'vue'
   import type { FlowNode } from '@/types/node-config'
   import DirectorySelector from '../DirectorySelector.vue'
 
@@ -167,20 +166,32 @@
   // 确保类型正确
   type ExportType = 'excel' | 'csv' | 'json' | 'docx' | 'pdf' | 'image' | 'txt'
 
-  // 初始化默认值
-  if (!props.node.properties.exportType) {
-    props.node.properties.exportType = 'excel' as ExportType
-    props.node.properties.fileName = 'export'
-    props.node.properties.dataSource = 'variable'
-    props.node.properties.includeHeaders = true
-    props.node.properties.encoding = 'utf-8'
-    props.node.properties.sheetName = 'Sheet1'
-    props.node.properties.delimiter = ','
-    props.node.properties.saveMode = 'auto'
-    props.node.properties.savePath = ''
-    props.node.properties.title = '导出数据'
-    props.node.properties.pageSize = 'A4'
-    props.node.properties.imageFormat = 'png'
+  // 初始化默认值（逐项补齐，避免已有配置缺少部分属性时无法保存）
+  const defaultExportProperties: Record<string, any> = {
+    exportType: 'excel',
+    fileName: 'export',
+    dataSource: 'variable',
+    variableName: '',
+    includeHeaders: true,
+    encoding: 'utf-8',
+    sheetName: 'Sheet1',
+    delimiter: ',',
+    saveMode: 'auto',
+    savePath: '',
+    title: '导出数据',
+    pageSize: 'A4',
+    imageFormat: 'png',
+  }
+  for (const [key, value] of Object.entries(defaultExportProperties)) {
+    if (props.node.properties[key] === undefined || props.node.properties[key] === '') {
+      if (key === 'variableName' || key === 'savePath') {
+        if (props.node.properties[key] === undefined) {
+          props.node.properties[key] = value
+        }
+        continue
+      }
+      props.node.properties[key] = value
+    }
   }
 
   // 类型检查辅助函数
@@ -210,7 +221,7 @@
   }
 
   const handleChange = (prop: string) => {
-    emit('update', { [prop]: props.node.properties[prop] })
+    emit('update', prop)
   }
 
   const handleSaveModeChange = () => {

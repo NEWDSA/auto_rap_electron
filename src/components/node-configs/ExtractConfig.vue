@@ -238,7 +238,6 @@
 
 <script setup lang="ts">
   import { ref } from 'vue'
-  import type { FlowNode } from '@/types/node-config'
   import { ipcRenderer } from '@/utils/electron'
   import { ElMessage } from 'element-plus'
   import { InfoFilled } from '@element-plus/icons-vue'
@@ -325,9 +324,10 @@
         }
         ElMessage.success('元素选择成功')
       }
-    } catch (error) {
+    } catch (error: unknown) {
       console.error('选择元素失败:', error)
-      ElMessage.error(error.message || '选择元素失败')
+      const message = error instanceof Error ? error.message : String(error)
+      ElMessage.error(message || '选择元素失败')
     } finally {
       isSelecting.value = false
     }

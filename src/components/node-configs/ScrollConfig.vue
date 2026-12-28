@@ -71,7 +71,6 @@
 
 <script setup lang="ts">
   import { ref } from 'vue'
-  import type { FlowNode } from '@/types/node-config'
   import { ipcRenderer } from '@/utils/electron'
   import { ElMessage } from 'element-plus'
 
@@ -95,11 +94,13 @@
     (e: 'update', key: string): void
   }>()
 
-  // 确保timeout有默认值
-  // if (props.node.properties.waitForScroll && props.node.properties.timeout === undefined) {
-  //   props.node.properties.timeout = 30
-  // }
-  props.node.properties.timeout = 30
+  // 仅在未配置时初始化默认值，避免覆盖用户已有配置
+  if (props.node.properties.actionType === undefined) {
+    props.node.properties.actionType = 'scrollToBottom'
+  }
+  if (props.node.properties.timeout === undefined) {
+    props.node.properties.timeout = 30
+  }
   const isSelecting = ref(false)
 
   const handleChange = (key: string) => {

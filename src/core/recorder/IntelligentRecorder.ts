@@ -1,4 +1,4 @@
-import { FlowNode, NodeProperties } from '@/types/node-config'
+import { FlowNode } from '@/types/node-config'
 import { v4 as uuidv4 } from 'uuid'
 
 // 录制的操作类型
@@ -9,7 +9,14 @@ export enum RecordActionType {
   SCROLL = 'scroll',
   KEYBOARD = 'keyboard',
   EXTRACT = 'extract',
+  // 桌面（系统级）录制动作
+  DESKTOP_CLICK = 'desktop-click',
+  DESKTOP_TYPE = 'desktop-type',
+  DESKTOP_KEY = 'desktop-key',
+  DESKTOP_SCROLL = 'desktop-scroll',
 }
+
+export type RecordingMode = 'browser' | 'desktop'
 
 // 录制的操作数据
 export interface RecordAction {
@@ -48,6 +55,7 @@ export class IntelligentRecorder {
     userAgent: string
   } | null = null
   private options: RecorderOptions
+  private recordingMode: RecordingMode = 'browser'
 
   constructor(options: RecorderOptions = {}) {
     this.options = {
@@ -121,7 +129,18 @@ export class IntelligentRecorder {
    * 将录制的动作转换为流程节点
    */
   public actionsToFlowNodes(): FlowNode[] {
-    if (!this.browserInfo) {
+    const isDesktop =
+      this.recordingMode === 'desktop' ||
+      this.actions.some(action =>
+        [
+          RecordActionType.DESKTOP_CLICK,
+          RecordActionType.DESKTOP_TYPE,
+          RecordActionType.DESKTOP_KEY,
+          RecordActionType.DESKTOP_SCROLL,
+        ].includes(action.type)
+      )
+
+    if (!isDesktop && !this.browserInfo) {
       throw new Error('没有浏览器信息，无法生成流程')
     }
 
@@ -145,32 +164,31 @@ export class IntelligentRecorder {
     }
     nodes.push(startNode)
 
-    // 添加浏览器节点
-    yPosition += 100
-    const browserNode: FlowNode = {
-      id: uuidv4(),
-      type: 'browser',
-      x: xPosition,
-      y: yPosition,
-      text: '打开浏览器',
-      properties: {
-        name: '打开浏览器',
-        nodeType: 'browser',
-        actionType: 'goto',
-        browserActionType: 'goto',
-        url: this.browserInfo.url,
-        waitForLoad: true,
-        timeout: 30,
-        headless: false,
-        incognito: false,
-        width: 1280,
-        height: 800,
-      },
+    // 添加浏览器节点（仅网页模式）
+    if (!isDesktop && this.browserInfo) {
+      yPosition += 100
+      const browserNode: FlowNode = {
+        id: uuidv4(),
+        type: 'browser',
+        x: xPosition,
+        y: yPosition,
+        text: '打开浏览器',
+        properties: {
+          name: '打开浏览器',
+          nodeType: 'browser',
+          actionType: 'goto',
+          browserActionType: 'goto',
+          url: this.browserInfo.url,
+          waitForLoad: true,
+          timeout: 30,
+          headless: false,
+          incognito: false,
+          width: 1280,
+          height: 800,
+        },
+      }
+      nodes.push(browserNode)
     }
-    nodes.push(browserNode)
-
-    // 上一个节点的ID (用于连接)
-    let lastNodeId = browserNode.id
 
     // 按时间戳排序操作
     const sortedActions = [...this.actions].sort((a, b) => a.timestamp - b.timestamp)
@@ -205,12 +223,23 @@ export class IntelligentRecorder {
         case RecordActionType.EXTRACT:
           node = this.createExtractNode(action, xPosition, yPosition)
           break
+        case RecordActionType.DESKTOP_CLICK:
+          node = this.createDesktopClickNode(action, xPosition, yPosition)
+          break
+        case RecordActionType.DESKTOP_TYPE:
+          node = this.createDesktopTypeNode(action, xPosition, yPosition)
+          break
+        case RecordActionType.DESKTOP_KEY:
+          node = this.createDesktopKeyNode(action, xPosition, yPosition)
+          break
+        case RecordActionType.DESKTOP_SCROLL:
+          node = this.createDesktopScrollNode(action, xPosition, yPosition)
+          break
       }
 
       if (node) {
         console.log(`创建节点: 类型=${node.type}, ID=${node.id}`)
         nodes.push(node)
-        lastNodeId = node.id
       }
     }
 
@@ -468,6 +497,213 @@ export class IntelligentRecorder {
         timeout: 5000,
       },
     }
+  }
+
+  /**
+   * 创建桌面点击节点
+   */
+  private createDesktopClickNode(action: RecordAction, x: number, y: number): FlowNode {
+    const data = action.data || {}
+    const button = data.button || 'left'
+    const clickCount = Math.max(1, Number(data.clickCount) || 1)
+    const buttonLabel = button === 'right' ? '右键' : button === 'middle' ? '中键' : '左键'
+    const countLabel = clickCount > 1 ? `${clickCount}连击` : ''
+    const screenX = Number(data.x) || 0
+    const screenY = Number(data.y) || 0
+
+    // UIA locator 信息（录制时由主进程异步反查回填）
+    const uiaLocator = data.uiaLocator
+    const hasUia = Boolean(uiaLocator && (uiaLocator.name || uiaLocator.automationId))
+    const uiaRect = uiaLocator?.boundingRect
+    const uiaWidth = uiaRect ? uiaRect.right - uiaRect.left : 0
+    const uiaHeight = uiaRect ? uiaRect.bottom - uiaRect.top : 0
+    const uiaRelativeX = uiaWidth > 0 ? (screenX - uiaRect.left) / uiaWidth : undefined
+    const uiaRelativeY = uiaHeight > 0 ? (screenY - uiaRect.top) / uiaHeight : undefined
+
+    // 节点显示名称：有 UIA 时优先显示控件描述，否则显示坐标
+    let displayName: string
+    if (hasUia) {
+      const ctrlLabel = this.getControlTypeLabel(uiaLocator.controlType)
+      const targetLabel = uiaLocator.automationId || uiaLocator.name
+      displayName = `${ctrlLabel}「${targetLabel}」`
+      if (button !== 'left') displayName = `${buttonLabel}${displayName}`
+      if (clickCount > 1) displayName = `${clickCount}连击 ${displayName}`
+    } else {
+      displayName = `桌面${buttonLabel}${countLabel} (${screenX}, ${screenY})`
+    }
+
+    return {
+      id: uuidv4(),
+      type: 'desktop',
+      x,
+      y,
+      text: '桌面点击',
+      properties: {
+        name: displayName,
+        nodeType: 'desktop',
+        actionType: 'click',
+        x: screenX,
+        y: screenY,
+        coordinateSpace: data.coordinateSpace === 'physical' ? 'physical' : undefined,
+        dpiScale: data.dpiScale,
+        logicalX: data.logicalX,
+        logicalY: data.logicalY,
+        button,
+        clickCount,
+        delay: 100,
+        // UIA locator 字段（回放时优先使用）
+        uiaControlType: uiaLocator?.controlType,
+        uiaName: uiaLocator?.name,
+        uiaAutomationId: uiaLocator?.automationId,
+        uiaWindowTitle: uiaLocator?.windowTitle,
+        uiaClassName: uiaLocator?.className,
+        uiaWindowClassName: uiaLocator?.windowClassName,
+        uiaRelativeX,
+        uiaRelativeY,
+        hasUiaLocator: hasUia,
+      },
+    }
+  }
+
+  /** 控件类型短标识 → 中文标签 */
+  private getControlTypeLabel(controlType?: string): string {
+    const map: Record<string, string> = {
+      button: '按钮',
+      edit: '输入框',
+      menuitem: '菜单项',
+      checkbox: '复选框',
+      combobox: '下拉框',
+      listitem: '列表项',
+      label: '文本',
+      radiobutton: '单选框',
+      tab: '标签页',
+      treeitem: '树节点',
+      datagrid: '表格',
+      dataitem: '表格行',
+      hyperlink: '链接',
+      slider: '滑块',
+      spinner: '数字框',
+      progressbar: '进度条',
+      image: '图片',
+      window: '窗口',
+      pane: '面板',
+      custom: '控件',
+    }
+    return (controlType && map[controlType]) || '控件'
+  }
+
+  /**
+   * 创建桌面文本输入节点
+   */
+  private createDesktopTypeNode(action: RecordAction, x: number, y: number): FlowNode {
+    const text = String(action.data?.text ?? '')
+    const displayText = text.length > 12 ? text.substring(0, 12) + '...' : text
+
+    return {
+      id: uuidv4(),
+      type: 'desktop',
+      x,
+      y,
+      text: '桌面输入',
+      properties: {
+        name: `桌面输入 ${displayText}`,
+        nodeType: 'desktop',
+        actionType: 'type',
+        text,
+        typingDelay: 20,
+        delay: 0,
+      },
+    }
+  }
+
+  /**
+   * 创建桌面按键节点
+   */
+  private createDesktopKeyNode(action: RecordAction, x: number, y: number): FlowNode {
+    const key = action.data?.key || ''
+    const modifiers: string[] = Array.isArray(action.data?.modifiers)
+      ? action.data.modifiers
+      : []
+
+    return {
+      id: uuidv4(),
+      type: 'desktop',
+      x,
+      y,
+      text: '桌面按键',
+      properties: {
+        name: `桌面按键 ${modifiers.length > 0 ? modifiers.join('+') + '+' : ''}${key}`,
+        nodeType: 'desktop',
+        actionType: 'key',
+        key,
+        modifiers,
+        delay: 50,
+      },
+    }
+  }
+
+  /**
+   * 创建桌面滚轮节点
+   */
+  private createDesktopScrollNode(action: RecordAction, x: number, y: number): FlowNode {
+    const data = action.data || {}
+    const delta = Number(data.delta) || 0
+    const orientation = data.orientation === 'horizontal' ? 'horizontal' : 'vertical'
+
+    // 兼容 uiohook 以 1 为一格或 120 为一格滚动的两种取值
+    const rawNotches = Math.abs(delta) >= 120 ? Math.abs(delta) / 120 : Math.abs(delta)
+    const scrollAmount = Math.max(1, Math.round(rawNotches))
+
+    let scrollDirection: 'up' | 'down' | 'left' | 'right' = 'down'
+    if (orientation === 'horizontal') {
+      scrollDirection = delta >= 0 ? 'right' : 'left'
+    } else {
+      // uiohook 在 Windows 上垂直滚动 rotation > 0 表示向下，< 0 表示向上
+      scrollDirection = delta > 0 ? 'down' : 'up'
+    }
+
+    const dirLabel: Record<string, string> = {
+      up: '向上',
+      down: '向下',
+      left: '向左',
+      right: '向右',
+    }
+
+    return {
+      id: uuidv4(),
+      type: 'desktop',
+      x,
+      y,
+      text: '桌面滚动',
+      properties: {
+        name: `桌面滚轮${dirLabel[scrollDirection]} ${scrollAmount} 格`,
+        nodeType: 'desktop',
+        actionType: 'scroll',
+        scrollDirection,
+        scrollAmount,
+        x: Number(data.x) || 0,
+        y: Number(data.y) || 0,
+        coordinateSpace: data.coordinateSpace === 'physical' ? 'physical' : undefined,
+        dpiScale: data.dpiScale,
+        logicalX: data.logicalX,
+        logicalY: data.logicalY,
+        delay: 0,
+      },
+    }
+  }
+
+  /**
+   * 设置录制模式（网页 / 桌面应用）
+   */
+  public setRecordingMode(mode: RecordingMode): void {
+    this.recordingMode = mode
+  }
+
+  /**
+   * 获取录制模式
+   */
+  public getRecordingMode(): RecordingMode {
+    return this.recordingMode
   }
 
   /**

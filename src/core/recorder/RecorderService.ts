@@ -1,4 +1,4 @@
-import { BrowserWindow, ipcMain, WebContents } from 'electron'
+import { BrowserWindow, WebContents } from 'electron'
 import * as path from 'path'
 import * as fs from 'fs'
 
@@ -24,39 +24,6 @@ export class RecorderService {
       ...options,
     }
 
-    // 注意：不要在这里调用registerIPCHandlers()，避免与main.ts中的注册冲突
-  }
-
-  /**
-   * 注册IPC处理程序
-   */
-  private registerIPCHandlers(): void {
-    ipcMain.handle('recorder:start', async (event, url: string) => {
-      try {
-        return await this.startRecording(url)
-      } catch (error) {
-        console.error('启动录制失败:', error)
-        return { success: false, error: (error as Error).message }
-      }
-    })
-
-    ipcMain.handle('recorder:stop', async event => {
-      try {
-        return await this.stopRecording()
-      } catch (error) {
-        console.error('停止录制失败:', error)
-        return { success: false, error: (error as Error).message }
-      }
-    })
-
-    ipcMain.handle('recorder:capture-action', async (event, action: any) => {
-      try {
-        return await this.captureAction(action)
-      } catch (error) {
-        console.error('捕获动作失败:', error)
-        return { success: false, error: (error as Error).message }
-      }
-    })
   }
 
   /**

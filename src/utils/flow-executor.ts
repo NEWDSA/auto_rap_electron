@@ -1,14 +1,14 @@
-import type { FlowNode } from '@/types/node-config'
+import type { FlowEdge, FlowNode } from '@/types/node-config'
 
 export class FlowExecutor {
   private isRunning: boolean = false
 
-  async start(nodes: FlowNode[]) {
+  async start(nodes: FlowNode[], edges?: FlowEdge[]) {
     if (this.isRunning) return
     this.isRunning = true
 
     try {
-      const result = await window.electronAPI.invoke('flow:start', nodes)
+      const result = await window.electronAPI.invoke('flow:start', { nodes, edges })
       if (!result.success) {
         throw new Error(result.error)
       }

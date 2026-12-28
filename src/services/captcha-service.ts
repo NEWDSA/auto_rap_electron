@@ -67,7 +67,7 @@ export class CaptchaService {
    */
   private async recognizeWithBaidu(
     imageData: string | Buffer,
-    captchaType: string
+    _captchaType: string
   ): Promise<CaptchaResult> {
     const apiUrl = 'https://aip.baidubce.com/rest/2.0/ocr/v1/general_basic'
 
@@ -113,11 +113,10 @@ export class CaptchaService {
    * 腾讯OCR识别
    */
   private async recognizeWithTencent(
-    imageData: string | Buffer,
-    captchaType: string
+    _imageData: string | Buffer,
+    _captchaType: string
   ): Promise<CaptchaResult> {
     // 腾讯云OCR API实现
-    const apiUrl = 'https://ocr.tencentcloudapi.com/'
 
     // 这里需要实现腾讯云的签名算法和API调用
     // 由于腾讯云API较为复杂，建议使用官方SDK
@@ -129,8 +128,8 @@ export class CaptchaService {
    * 阿里云OCR识别
    */
   private async recognizeWithAliyun(
-    imageData: string | Buffer,
-    captchaType: string
+    _imageData: string | Buffer,
+    _captchaType: string
   ): Promise<CaptchaResult> {
     // 阿里云OCR API实现
     throw new Error('阿里云OCR识别功能待实现，请使用官方SDK')
@@ -141,7 +140,7 @@ export class CaptchaService {
    */
   private async recognizeWithYoudao(
     imageData: string | Buffer,
-    captchaType: string
+    _captchaType: string
   ): Promise<CaptchaResult> {
     const apiUrl = 'https://openapi.youdao.com/ocrapi'
 

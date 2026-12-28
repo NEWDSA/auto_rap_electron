@@ -4,7 +4,7 @@
       <el-select v-model="localActionType" @change="handleActionTypeChange">
         <el-option label="打开网页" value="goto" />
         <el-option label="点击元素" value="click" />
-        <el-option label="刷新页面" value="refresh" />
+        <el-option label="刷新页面" value="reload" />
         <el-option label="后退" value="back" />
         <el-option label="前进" value="forward" />
         <el-option label="关闭页面" value="close" />
@@ -137,6 +137,7 @@
   import { onMounted, ref, watch } from 'vue'
   import type { FlowNode } from '@/types/node-config'
   import { Link, Position } from '@element-plus/icons-vue'
+  import { ElMessage } from 'element-plus'
   import { ipcRenderer } from '@/utils/electron'
 
   const props = defineProps<{
@@ -224,12 +225,15 @@
 
   const openBrowserForClick = async () => {
     try {
-      await ipcRenderer.invoke('open-browser', {
+      const result = await ipcRenderer.invoke('open-browser', {
         url: props.node.properties.url || 'about:blank',
         width: props.node.properties.width,
         height: props.node.properties.height,
         userAgent: props.node.properties.userAgent,
       })
+      if (result?.stoppedTaskName) {
+        ElMessage.warning(`已停止正在运行的任务「${result.stoppedTaskName}」，并打开内置浏览器`)
+      }
 
       // 等待元素选择
       const selector = await ipcRenderer.invoke('element:startPicker')
@@ -244,41 +248,48 @@
 
   const openBrowser = async () => {
     try {
-      await ipcRenderer.invoke('open-browser', {
+      const result = await ipcRenderer.invoke('open-browser', {
         url: props.node.properties.url || 'about:blank',
         width: props.node.properties.width,
         height: props.node.properties.height,
         userAgent: props.node.properties.userAgent,
       })
+      if (result?.stoppedTaskName) {
+        ElMessage.warning(`已停止正在运行的任务「${result.stoppedTaskName}」，并打开内置浏览器`)
+      }
     } catch (error) {
       console.error('打开浏览器失败:', error)
     }
   }
 
   onMounted(() => {
+    // 兼容旧流程中保存的 refresh 操作名
+    if ((props.node.properties.actionType as string) === 'refresh') {
+      props.node.properties.actionType = 'reload'
+    }
     // 初始化默认值
     if (!props.node.properties.actionType) {
       props.node.properties.actionType = 'goto'
       localActionType.value = 'goto'
     }
-    if (!props.node.properties.waitForLoad) {
+    if (props.node.properties.waitForLoad === undefined) {
       props.node.properties.waitForLoad = true
       localWaitForLoad.value = true
     }
-    if (!props.node.properties.timeout) {
+    if (props.node.properties.timeout === undefined) {
       props.node.properties.timeout = 30
     }
 
-    if (!props.node.properties.width) {
+    if (props.node.properties.width === undefined) {
       props.node.properties.width = 1280
     }
-    if (!props.node.properties.height) {
+    if (props.node.properties.height === undefined) {
       props.node.properties.height = 800
     }
-    if (!props.node.properties.waitAfterClick) {
+    if (props.node.properties.waitAfterClick === undefined) {
       props.node.properties.waitAfterClick = true
     }
-    if (!props.node.properties.clickTimeout) {
+    if (props.node.properties.clickTimeout === undefined) {
       props.node.properties.clickTimeout = 5
     }
 

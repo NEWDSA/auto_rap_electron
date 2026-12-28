@@ -16,7 +16,7 @@ export const ipcRenderer = {
 if (typeof window !== 'undefined' && electronAPI) {
   // 监听自动化语音播放请求
   try {
-    ipcRenderer.on('automation:speak', async (event: any, data: any) => {
+    ipcRenderer.on('automation:speak', async (_event: any, data: any) => {
       try {
         const { text, options } = data
 

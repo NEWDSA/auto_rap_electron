@@ -190,7 +190,6 @@
   import { ElMessage } from 'element-plus'
   import {
     CaptchaService,
-    type CaptchaConfig as CaptchaServiceConfig,
     defaultCaptchaConfigs,
   } from '@/services/captcha-service'
 
@@ -225,29 +224,58 @@
   }
 
   const props = defineProps<{
-    modelValue: CaptchaNodeConfig
+    node: {
+      properties: Record<string, any>
+    }
   }>()
 
   const emit = defineEmits<{
-    'update:modelValue': [value: CaptchaNodeConfig]
+    (e: 'update', key: string): void
   }>()
 
-  // 配置数据
-  const config = ref<CaptchaNodeConfig>({
+  const defaultConfig: CaptchaNodeConfig = {
     name: '验证码识别',
     nodeType: 'captcha',
     provider: 'baidu',
     apiKey: '',
+    secretKey: '',
+    apiUrl: '',
     captchaSource: 'element',
+    captchaSelector: '',
+    screenshotType: 'viewport',
+    x: 0,
+    y: 0,
+    width: 300,
+    height: 100,
     captchaType: 'normal',
     resultVariable: 'captcha_result',
+    inputSelector: '',
     autoInput: true,
     timeout: 30,
     retryCount: 2,
     onFailure: 'manual',
     saveImage: false,
-    ...props.modelValue,
-  })
+    imagePath: './captcha_images/',
+  }
+
+  // 初始化缺失的默认属性，直接绑定 node.properties
+  for (const [key, value] of Object.entries(defaultConfig)) {
+    if (props.node.properties[key] === undefined) {
+      props.node.properties[key] = value
+    }
+  }
+  if (!props.node.properties.name) {
+    props.node.properties.name = '验证码识别'
+  }
+  if (!props.node.properties.nodeType) {
+    props.node.properties.nodeType = 'captcha'
+  }
+  if (!props.node.properties.variableName) {
+    props.node.properties.variableName = props.node.properties.resultVariable
+  }
+
+  // 始终引用真实的节点属性对象
+  const config = computed<CaptchaNodeConfig>(() => props.node.properties as CaptchaNodeConfig)
 
   // 状态
   const isPickingElement = ref(false)
@@ -260,11 +288,11 @@
     return ['baidu', 'tencent', 'ttshitu'].includes(config.value.provider)
   })
 
-  // 监听配置变化
+  // 监听配置变化并通知父组件保存节点属性
   watch(
-    config,
-    newConfig => {
-      emit('update:modelValue', newConfig)
+    () => props.node.properties,
+    () => {
+      emit('update', 'properties')
     },
     { deep: true }
   )

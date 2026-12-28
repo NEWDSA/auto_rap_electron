@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       'open-browser',
       'element:startPicker',
       'extract:preview',
+      // DOM 摘要（AI 生成节点前抓取真实页面结构）
+      'dom:snapshot',
       'window:toggleFullscreen',
       'save-configuration',
       'get-all-configurations',
@@ -26,9 +28,23 @@ contextBridge.exposeInMainWorld('electronAPI', {
       'get-database-path',
       'set-database-path',
       'build-database-path',
+      // 应用运行配置（开机自启动 / 后台运行）
+      'app-settings:get',
+      'app-settings:update',
       // 录制相关通道
       'recorder:start',
+      'recorder:start-desktop',
+      'recorder:countdown-set',
       'recorder:stop',
+      'recorder:pause',
+      'recorder:resume',
+      'recorder:toggle-pause',
+      'recorder:overlay-status',
+      'recorder:hotkey-get',
+      'recorder:hotkey-check',
+      'recorder:hotkey-set',
+      'recorder:pause-hotkey-check',
+      'recorder:pause-hotkey-set',
       'recorder:capture-action',
       'test-ipc-channel',
       // 自动化相关通道
@@ -45,6 +61,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       // AI配置相关通道
       'get-ai-config',
       'save-ai-config',
+      // 大模型节点连接测试
+      'llm:test',
       // 统计相关通道
       'get-stats',
       // 系统电源控制
@@ -81,6 +99,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const validChannels = [
       'recorder:action-captured',
       'recorder:recording-completed',
+      'recorder:countdown',
+      'recorder:status',
       'automation:export-data',
       // 任务调度相关事件通道
       'scheduler:task-started',

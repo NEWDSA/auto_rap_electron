@@ -42,4 +42,13 @@ build
 .env.*.local
 
 # Electron
-out/ 
+out/
+
+# Local caches & tooling
+.pnpm-store/
+__pycache__/
+*.pyc
+.screenshots/
+.workbuddy/
+playwright-report/
+download_test/

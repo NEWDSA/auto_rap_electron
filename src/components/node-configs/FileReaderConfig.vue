@@ -92,7 +92,7 @@
 </template>
 
 <script setup lang="ts">
-  import { ref, watch, computed } from 'vue'
+  import { computed } from 'vue'
   import { ElMessage, ElMessageBox } from 'element-plus'
   import { ipcRenderer } from '@/utils/electron'
   import type { NodeConfigProps } from '@/types/node-config'
@@ -110,20 +110,20 @@
     extractTables: false,
   }
 
-  // 使用 computed 来避免响应式冲突和默认值覆盖问题
-  const config = computed({
-    get: () => {
-      const nodeProps = props.node.properties || {}
-      return {
-        ...defaultConfig,
-        ...nodeProps,
+  // 初始化缺失的默认属性，直接读写真实的 node.properties，避免 getter 每次返回新对象导致输入丢失
+  const initDefaultProperties = () => {
+    const nodeProps = props.node.properties
+    if (!nodeProps) return
+    for (const [key, value] of Object.entries(defaultConfig)) {
+      if (nodeProps[key] === undefined) {
+        nodeProps[key] = value
       }
-    },
-    set: newConfig => {
-      // 直接更新节点属性，避免中间状态
-      Object.assign(props.node.properties, newConfig)
-    },
-  })
+    }
+  }
+  initDefaultProperties()
+
+  // 始终返回真实的节点属性对象，模板中的 v-model 才能写回 node.properties
+  const config = computed<Record<string, any>>(() => props.node.properties)
 
   const handleChange = (key: string) => {
     props.onUpdate?.(key)

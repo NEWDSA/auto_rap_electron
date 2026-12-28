@@ -24,7 +24,7 @@ export function initializeIpcHandlers() {
   // 监听导出数据请求
   window.electronAPI.on(
     'automation:export-data',
-    async (event: IpcRendererEvent, message: ExportMessage) => {
+    async (_event: IpcRendererEvent, message: ExportMessage) => {
       try {
         if (!message || !message.options) {
           console.error('导出数据无效: 未收到有效的选项')

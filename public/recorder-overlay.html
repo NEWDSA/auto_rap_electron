@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>录制状态</title>
+    <style>
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      html, body {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+        font-family: "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+      }
+
+      /* 悬浮状态条（顶部栏可拖动，按钮区域单独排除拖动） */
+      .bar {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        height: 100%;
+        padding: 0 14px;
+        border-radius: 14px;
+        background: rgba(24, 27, 34, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.36);
+        color: #f3f4f6;
+        -webkit-app-region: drag;
+      }
+
+      .dot {
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+        flex: 0 0 auto;
+        background: #f43f5e;
+        box-shadow: 0 0 0 4px rgba(244, 63, 94, 0.2);
+        animation: pulse 1.4s ease-in-out infinite;
+      }
+      .bar.countdown .dot { background: #f59e0b; box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.2); }
+      .bar.paused .dot { background: #9ca3af; box-shadow: 0 0 0 4px rgba(156, 163, 175, 0.2); animation: none; }
+
+      .info { flex: 1; min-width: 0; line-height: 1.25; }
+      .title { font-size: 13px; font-weight: 600; white-space: nowrap; }
+      .meta { font-size: 10px; color: #9ca3af; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+      .btn {
+        border: 0;
+        border-radius: 8px;
+        padding: 6px 11px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        color: #f3f4f6;
+        background: rgba(255, 255, 255, 0.12);
+        transition: background 0.15s ease;
+        white-space: nowrap;
+        -webkit-app-region: no-drag;
+      }
+      .btn:hover { background: rgba(255, 255, 255, 0.22); }
+      .btn.danger { background: #e11d48; }
+      .btn.danger:hover { background: #f43f5e; }
+      .hidden { display: none !important; }
+
+      /* 全屏倒计时遮罩 */
+      .countdown {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        background: radial-gradient(circle at 50% 50%, rgba(10, 12, 18, 0.32) 0%, rgba(10, 12, 18, 0.58) 100%);
+        color: #f8fafc;
+      }
+      .countdown-ring {
+        width: min(42vh, 42vw);
+        height: min(42vh, 42vw);
+        min-width: 180px;
+        min-height: 180px;
+        border-radius: 50%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: rgba(18, 21, 28, 0.82);
+        border: 6px solid rgba(244, 63, 94, 0.55);
+        box-shadow: 0 0 0 12px rgba(244, 63, 94, 0.12), 0 0 80px rgba(244, 63, 94, 0.4),
+          inset 0 0 60px rgba(244, 63, 94, 0.12);
+        animation: countdownGlow 1s ease-in-out infinite;
+      }
+      .countdown-num {
+        font-size: min(20vw, 20vh);
+        font-weight: 800;
+        line-height: 1;
+        color: #ff3b4e;
+        text-shadow: 0 0 42px rgba(255, 59, 78, 0.55);
+        font-variant-numeric: tabular-nums;
+      }
+      .countdown-num.pop { animation: numPop 0.45s ease-out; }
+      .countdown-title {
+        margin-top: 32px;
+        font-size: 28px;
+        font-weight: 700;
+        letter-spacing: 4px;
+        color: #ffffff;
+        text-shadow: 0 2px 14px rgba(0, 0, 0, 0.65);
+      }
+      .countdown-hint {
+        margin-top: 12px;
+        font-size: 15px;
+        color: rgba(255, 255, 255, 0.76);
+        text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+      }
+
+      @keyframes pulse {
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50% { opacity: 0.45; transform: scale(1.15); }
+      }
+      @keyframes countdownGlow {
+        0%, 100% {
+          box-shadow: 0 0 0 12px rgba(244, 63, 94, 0.12), 0 0 70px rgba(244, 63, 94, 0.35),
+            inset 0 0 50px rgba(244, 63, 94, 0.12);
+        }
+        50% {
+          box-shadow: 0 0 0 22px rgba(244, 63, 94, 0.05), 0 0 110px rgba(244, 63, 94, 0.55),
+            inset 0 0 70px rgba(244, 63, 94, 0.18);
+        }
+      }
+      @keyframes numPop {
+        0% { transform: scale(1.35); opacity: 0.2; }
+        100% { transform: scale(1); opacity: 1; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="bar" class="bar hidden">
+      <div class="dot"></div>
+      <div class="info">
+        <div id="title" class="title">正在录制</div>
+        <div id="meta" class="meta"></div>
+      </div>
+      <button id="btnPause" class="btn">暂停</button>
+      <button id="btnStop" class="btn danger">结束</button>
+      <button id="btnCancel" class="btn danger hidden">取消</button>
+    </div>
+
+    <div id="countdown" class="countdown hidden">
+      <div class="countdown-ring">
+        <div id="countdownNum" class="countdown-num">3</div>
+      </div>
+      <div class="countdown-title">录制即将开始</div>
+      <div id="countdownHint" class="countdown-hint">请切换到目标程序</div>
+    </div>
+
+    <script>
+      const params = new URLSearchParams(location.search)
+      const view = params.get('view') === 'countdown' ? 'countdown' : 'bar'
+      const bar = document.getElementById('bar')
+      const countdownView = document.getElementById('countdown')
+      const countdownNum = document.getElementById('countdownNum')
+      const countdownHint = document.getElementById('countdownHint')
+      const title = document.getElementById('title')
+      const meta = document.getElementById('meta')
+      const btnPause = document.getElementById('btnPause')
+      const btnStop = document.getElementById('btnStop')
+      const btnCancel = document.getElementById('btnCancel')
+
+      function formatElapsed(ms) {
+        const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000))
+        const h = Math.floor(total / 3600)
+        const m = Math.floor((total % 3600) / 60)
+        const s = total % 60
+        const pad = n => String(n).padStart(2, '0')
+        return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`
+      }
+
+      if (view === 'bar') {
+        bar.classList.remove('hidden')
+      }
+
+      let lastCountdownSecond = null
+
+      function renderCountdown(status) {
+        if (!status || status.phase !== 'countdown') {
+          countdownView.classList.add('hidden')
+          return
+        }
+        countdownView.classList.remove('hidden')
+        const sec = Math.max(0, Number(status.seconds) || 0)
+        if (sec !== lastCountdownSecond) {
+          lastCountdownSecond = sec
+          countdownNum.textContent = String(sec)
+          countdownNum.classList.remove('pop')
+          void countdownNum.offsetWidth
+          countdownNum.classList.add('pop')
+        }
+        const hotkey = status.stopHotkey ? ` · 按 ${status.stopHotkey} 取消` : ''
+        countdownHint.textContent = `请切换到目标程序，倒计时结束后开始录制${hotkey}`
+      }
+
+      function render(status) {
+        if (!status) return
+        if (view === 'countdown') {
+          renderCountdown(status)
+          return
+        }
+
+        bar.classList.remove('countdown', 'paused')
+        btnPause.classList.add('hidden')
+        btnStop.classList.add('hidden')
+        btnCancel.classList.add('hidden')
+
+        if (status.phase === 'countdown') {
+          bar.classList.add('countdown')
+          title.textContent = `${Number(status.seconds) || 0} 秒后开始录制...`
+          meta.textContent = `请切换到目标程序 · ${status.stopHotkey} 取消`
+          btnCancel.classList.remove('hidden')
+        } else if (status.phase === 'recording') {
+          title.textContent = `录制中  ${formatElapsed(status.elapsedMs)}`
+          meta.textContent = `${status.actions} 个操作 · ${status.pauseHotkey} 暂停 / ${status.stopHotkey} 结束`
+          btnPause.textContent = '暂停'
+          btnPause.classList.remove('hidden')
+          btnStop.classList.remove('hidden')
+        } else if (status.phase === 'paused') {
+          bar.classList.add('paused')
+          title.textContent = `已暂停  ${formatElapsed(status.elapsedMs)}`
+          meta.textContent = `${status.actions} 个操作 · ${status.pauseHotkey} 继续 / ${status.stopHotkey} 结束`
+          btnPause.textContent = '继续'
+          btnPause.classList.remove('hidden')
+          btnStop.classList.remove('hidden')
+        }
+      }
+
+      btnPause.addEventListener('click', () => {
+        if (window.electronAPI) window.electronAPI.invoke('recorder:toggle-pause').catch(console.error)
+      })
+      btnStop.addEventListener('click', () => {
+        if (window.electronAPI) window.electronAPI.invoke('recorder:stop').catch(console.error)
+      })
+      btnCancel.addEventListener('click', () => {
+        if (window.electronAPI) window.electronAPI.invoke('recorder:stop').catch(console.error)
+      })
+
+      if (window.electronAPI) {
+        window.electronAPI.on('recorder:status', (_event, status) => render(status))
+        window.electronAPI
+          .invoke('recorder:overlay-status')
+          .then(res => render(res && res.data ? res.data : res))
+          .catch(() => {})
+      }
+    </script>
+  </body>
+</html>

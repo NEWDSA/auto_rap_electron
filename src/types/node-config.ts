@@ -1,5 +1,4 @@
-import type { Component, DefineComponent } from 'vue'
-import type * as ElementPlusIconsVue from '@element-plus/icons-vue'
+import type { DefineComponent } from 'vue'
 import { RectNodeModel } from '@logicflow/core'
 
 // 扩展 RectNodeModel 的类型定义
@@ -21,6 +20,7 @@ declare module '@logicflow/core' {
       textBaseline: string;
     };
     getNodeStyle(): Record<string, any>;
+    getTextStyle(): Record<string, any>;
   }
 
   interface BezierEdgeModel {
@@ -59,9 +59,14 @@ export interface NodeProperties {
   nodeType?: string
   parentId?: string
   branchType?: 'true' | 'false'
+  /** 节点是否启用：默认 true；false 时执行阶段跳过该节点并继续下游 */
+  enabled?: boolean
+
+  // 通用操作类型（各节点按自身语义使用）
+  actionType?: string
 
   // 浏览器节点属性
-  browserActionType?: 'goto' | 'back' | 'forward' | 'reload' | 'close' | 'maximize' | 'minimize'
+  browserActionType?: 'goto' | 'click' | 'back' | 'forward' | 'reload' | 'refresh' | 'close' | 'maximize' | 'minimize'
   url?: string
   waitForLoad?: boolean
   timeout?: number
@@ -70,6 +75,44 @@ export interface NodeProperties {
   headless?: boolean
   incognito?: boolean
   userAgent?: string
+  sessionName?: string
+  clickSelector?: string
+
+  // 桌面节点属性
+  desktopButton?: 'left' | 'right' | 'middle'
+  button?: 'left' | 'right' | 'middle'
+  clickCount?: number
+  scrollDirection?: 'up' | 'down' | 'left' | 'right'
+  scrollAmount?: number
+  delay?: number
+  /** 桌面节点坐标基准：physical=屏幕物理像素（录制生成，与截图一致），缺省=存量旧节点保持原样 */
+  coordinateSpace?: 'physical' | 'logical'
+  /** @deprecated 历史录制节点字段，不再用于坐标换算 */
+  dpiScale?: number
+  /** @deprecated 历史录制节点字段：误乘 dpiScale 的版本中保存的真实物理像素，仅用于兼容回放 */
+  logicalX?: number
+  /** @deprecated 历史录制节点字段：同上 */
+  logicalY?: number
+
+  // UIA（UI Automation）控件定位字段（录制时由 UIA 反查回填，回放时优先使用）
+  /** 是否成功反查到 UIA 控件 */
+  hasUiaLocator?: boolean
+  /** UIA 控件类型短标识：button / edit / menuitem / checkbox / combobox 等 */
+  uiaControlType?: string
+  /** UIA 控件 Name（按钮上显示的文字） */
+  uiaName?: string
+  /** UIA 控件 AutomationId（最稳定的定位标识） */
+  uiaAutomationId?: string
+  /** 所属顶层窗口的标题 */
+  uiaWindowTitle?: string
+  /** 控件类名（如 Start / Button），用于避免同名控件误匹配 */
+  uiaClassName?: string
+  /** 所属顶层窗口类名（如 Shell_TrayWnd），用于在所属窗口内精确查找 */
+  uiaWindowClassName?: string
+  /** 点击位置在录制时控件包围矩形内的横向比例（0~1），用于窗口移动后的当前位置回放 */
+  uiaRelativeX?: number
+  /** 点击位置在录制时控件包围矩形内的纵向比例（0~1） */
+  uiaRelativeY?: number
 
   // 鼠标和滚动节点属性
   mouseActionType?: 'moveToElement' | 'moveToPosition' | 'scrollToElement' | 'scrollToPosition' | 'scrollToTop' | 'scrollToBottom'
@@ -87,6 +130,10 @@ export interface NodeProperties {
   smooth?: boolean
   waitForScroll?: boolean
 
+  // 等待节点属性
+  waitType?: 'timeout' | 'visible' | 'hidden' | 'exists' | 'clickable'
+  reverse?: boolean
+
   // 输入节点属性
   text?: string
   clearFirst?: boolean
@@ -103,6 +150,8 @@ export interface NodeProperties {
   // 提取节点属性
   extractType?: 'text' | 'attribute' | 'html' | 'table' | 'list'
   attributeName?: string
+  customAttributeName?: string
+  customDataAttribute?: string
   variableName?: string
   headerSelector?: string
   rowSelector?: string
@@ -110,19 +159,59 @@ export interface NodeProperties {
   hasHeader?: boolean
   extractInnerHTML?: boolean
   trimContent?: boolean
+  enableFilter?: boolean
+  filterType?: string
+  filterValue?: string
+  filterCaseInsensitive?: boolean
+  filterNumeric?: boolean
   waitForVisible?: boolean
 
   description?: string
 
+  // 条件判断节点属性
+  condition?: string
+  value?: string
+
+  // 循环节点属性
+  loopType?: 'count' | 'condition' | 'elements'
+  count?: number
+
+  // 截图节点属性
+  screenshotType?: 'fullPage' | 'viewport' | 'element'
+  path?: string
+  quality?: number
+  omitBackground?: boolean
+
   // 导出相关属性
-  exportType?: 'excel' | 'csv' | 'json'
+  exportType?: 'excel' | 'csv' | 'json' | 'docx' | 'pdf' | 'image' | 'txt'
   fileName?: string
   dataSource?: 'variable' | 'extract'
   sheetName?: string
   delimiter?: string
   includeHeaders?: boolean
+  encoding?: string
   exportEncoding?: string
   saveMode?: 'auto' | 'select'
+  savePath?: string
+  title?: string
+  pageSize?: 'A4' | 'A3' | 'Letter'
+  imageFormat?: 'png' | 'jpeg'
+
+  // 验证码识别节点属性
+  provider?: 'baidu' | 'tencent' | 'aliyun' | 'youdao' | 'jfbym' | 'ttshitu' | 'custom'
+  apiKey?: string
+  secretKey?: string
+  apiUrl?: string
+  captchaSource?: 'screenshot' | 'element' | 'upload'
+  captchaSelector?: string
+  captchaType?: string
+  resultVariable?: string
+  inputSelector?: string
+  autoInput?: boolean
+  retryCount?: number
+  onFailure?: 'stop' | 'continue' | 'manual'
+  saveImage?: boolean
+  imagePath?: string
 
   // 电源控制相关属性
   action?: 'lock' | 'sleep' | 'restart' | 'shutdown'
@@ -148,16 +237,64 @@ export interface NodeProperties {
   outputFile?: string
   playImmediately?: boolean
 
+  // 视频下载相关属性
+  downloadDanmaku?: boolean
+  downloadSubtitle?: boolean
+  downloadThumbnail?: boolean
+  cookie?: string
+  progress?: number
+
+  // 视频转换相关属性
+  inputPath?: string
+  outputFormat?: string
+  outputDir?: string
+  outputPath?: string
+  overwrite?: boolean
+
+  // 邮件相关属性
+  host?: string
+  port?: number
+  secure?: boolean
+  user?: string
+  pass?: string
+  from?: string
+  to?: string
+  subject?: string
+  html?: string
+
+  // 大模型节点属性（apiUrl / apiKey / outputVariable / outputFormat 复用上方已有字段）
+  inputSource?: 'variable' | 'lastExtract' | 'text'
+  inputVariable?: string
+  inputText?: string
+  systemPrompt?: string
+  userPrompt?: string
+  model?: string
+  requestFormat?: 'openai' | 'claude' | 'custom'
+  customHeaders?: string
+  requestTemplate?: string
+  responsePath?: string
+  temperature?: number
+  maxTokens?: number
+  syncLastExtract?: boolean
+
   [key: string]: any
 }
 
 export interface FlowNode {
   id: string
-  type: 'start' | 'end' | 'browser' | 'click' | 'input' | 'extract' | 'keyboard' | 'mouse' | 'wait' | 'screenshot' | 'switch' | 'loop' | 'scroll' | 'export' | 'captcha' | 'power' | 'fileReader' | 'voice' | 'video-download' | 'video-convert' | 'email'
+  type: 'start' | 'end' | 'browser' | 'click' | 'input' | 'extract' | 'keyboard' | 'mouse' | 'wait' | 'screenshot' | 'switch' | 'loop' | 'scroll' | 'export' | 'captcha' | 'power' | 'fileReader' | 'voice' | 'video-download' | 'video-convert' | 'email' | 'desktop' | 'llm'
   x: number
   y: number
   text: string
   properties: NodeProperties
+}
+
+/** 流程连线（用于按连线拓扑顺序执行节点） */
+export interface FlowEdge {
+  id?: string
+  sourceNodeId: string
+  targetNodeId: string
+  [key: string]: any
 }
 
 export interface NodeConfigProps {

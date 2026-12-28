@@ -43,7 +43,6 @@
   import { ref, onMounted, onUnmounted } from 'vue'
   import LicenseDialog from './LicenseDialog.vue'
   import LicenseWatermark from './LicenseWatermark.vue'
-  import LicenseManager from '@/utils/licenseManager'
 
   const licenseValid = ref(true) // 默认通过
   const showExpiryWarning = ref(false)

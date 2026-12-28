@@ -5,16 +5,9 @@
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
-    "mcp:ui": "node scripts/mcp-ui-check.js",
-    "prebuild": "playwright install chromium && playwright install-deps chromium",
     "build": "vite build && tsc -p electron/tsconfig.json && electron-builder --config electron-builder.json",
     "build:with-types": "vue-tsc && vite build && tsc -p electron/tsconfig.json && electron-builder --config electron-builder.json",
     "preview": "vite preview",
-    "test:unit": "vitest",
-    "test:e2e": "playwright test",
-    "test:voice": "node test-chinese-voice.js",
-    "test:utf8": "node test-utf8-encoding.js",
-    "check:voices": "node check-voices.js",
     "start:utf8": "start-utf8.bat",
     "fix:encoding": "fix-encoding.bat",
     "lint": "eslint src electron --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --fix",
@@ -33,8 +26,10 @@
     "@element-plus/icons-vue": "^2.3.1",
     "@logicflow/core": "^1.2.23",
     "@logicflow/extension": "^1.2.23",
+    "@nut-tree-fork/nut-js": "^4.2.6",
     "@supabase/supabase-js": "^2.45.0",
     "@types/uuid": "^10.0.0",
+    "@uzen/kokoro-js": "^1.2.4",
     "@vueuse/core": "^10.7.1",
     "aws-sdk": "^2.1692.0",
     "axios": "^1.6.0",
@@ -44,9 +39,11 @@
     "exceljs": "^4.4.0",
     "file-saver": "^2.0.5",
     "html2canvas": "^1.4.1",
+    "iconv-lite": "^0.7.3",
     "jschardet": "^3.1.4",
     "jspdf": "^3.0.0",
     "jspdf-autotable": "^5.0.2",
+    "koffi": "^3.5.1",
     "mammoth": "^1.11.0",
     "node-tts-api": "^0.0.5",
     "nodemailer": "^6.9.8",
@@ -55,9 +52,11 @@
     "pinia": "2.1.0",
     "playwright": "1.41.0",
     "say": "^0.16.0",
+    "uiohook-napi": "^1.5.5",
     "uuid": "^11.1.0",
     "vue": "3.4.0",
-    "vue-router": "4.2.0"
+    "vue-router": "4.2.0",
+    "win-auto-ts": "^1.0.0"
   },
   "devDependencies": {
     "@electron/rebuild": "^3.7.1",
@@ -90,5 +89,13 @@
     "vitest": "1.2.1",
     "vue-tsc": "1.8.27"
   },
-  "packageManager": "pnpm@11.1.1+sha512.d1fdf5f73c617b64fa1a56a81c3c8dfe0e966e33a6010aa256b517ae77be21d93e05affc0de1a83b0e4f29d569f68b446ae8f068cd7247c0bb3df0fb4d7bdf9a"
+  "packageManager": "pnpm@11.1.1+sha512.d1fdf5f73c617b64fa1a56a81c3c8dfe0e966e33a6010aa256b517ae77be21d93e05affc0de1a83b0e4f29d569f68b446ae8f068cd7247c0bb3df0fb4d7bdf9a",
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "koffi",
+      "uiohook-napi",
+      "onnxruntime-node",
+      "protobufjs"
+    ]
+  }
 }

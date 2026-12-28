@@ -68,7 +68,7 @@ const router = createRouter({
 })
 
 // 路由守卫
-router.beforeEach((to, from, next) => {
+router.beforeEach((to, _from, next) => {
   // 设置标题
   document.title = `${to.meta.title || 'AutoRAP'} - 自动化RPA工具`
   next()

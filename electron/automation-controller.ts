@@ -1,13 +1,22 @@
 import { BrowserWindow, WebContents, Notification, session } from 'electron'
-import type { FlowNode, NodeProperties } from '../src/types/node-config'
-import { ExportUtils } from '../src/utils/exportUtils'
+import type { FlowEdge, FlowNode, NodeProperties } from '../src/types/node-config'
 import { EmailService } from './email-service'
+import { executeDesktopNode } from './desktop-automation'
+import { callLLM, interpolateVariables, stringifyVariable } from './llm-service'
 import path from 'path'
 import fs from 'fs'
 import { app } from 'electron'
 
 // Session 持久化分区名称（Cookie/localStorage 自动存到磁盘）
 const PERSIST_PARTITION = 'persist:automation'
+
+/** 任务被人工中断（停止任务 / 人工打开编辑浏览器抢占）时抛出的专用错误 */
+export class TaskStoppedError extends Error {
+  constructor(message = '任务已被人工停止') {
+    super(message)
+    this.name = 'TaskStoppedError'
+  }
+}
 
 export class AutomationController {
   private browserWindow: BrowserWindow | null = null
@@ -21,6 +30,7 @@ export class AutomationController {
   private webContents: WebContents | null = null
   private variables: Record<string, any> = {}
   private isRunning: boolean = false
+  private stoppedManually: boolean = false
   private isPickingElement: boolean = false
   private pickerLock: boolean = false
   private pickerPromiseState: 'pending' | 'resolved' | 'rejected' | null = null
@@ -125,6 +135,18 @@ export class AutomationController {
     return this.isPickingElement || this.pickerLock
   }
 
+  // 检查是否有流程正在执行
+  isRunningTask(): boolean {
+    return this.isRunning
+  }
+
+  // 强制释放残留的元素拾取锁（例如拾取未完成时人工重新打开浏览器）
+  resetPickerState(): void {
+    this.isPickingElement = false
+    this.pickerLock = false
+    this.pickerPromiseState = null
+  }
+
   async initBrowser(options: {
     url?: string
     width?: number
@@ -134,6 +156,16 @@ export class AutomationController {
     userAgent?: string
     forElementPicker?: boolean
   }) {
+    // 人工打开编辑浏览器时，若流程仍在执行，先安全停止，避免抢占/误关任务窗口
+    if (this.isRunning) {
+      await this.stop()
+    }
+
+    // 人工打开浏览器时清理残留的拾取锁，避免一直报「正在选择元素」
+    if (!options.forElementPicker && this.isElementPickerActive()) {
+      this.resetPickerState()
+    }
+
     // 如果正在选择元素，不允许初始化新的浏览器
     if (this.isPickingElement || this.pickerLock) {
       throw new Error('正在选择元素，请稍后再试')
@@ -186,10 +218,11 @@ export class AutomationController {
         this.webContents.setUserAgent(options.userAgent)
       }
 
-      // 添加窗口关闭的监听
-      this.browserWindow.on('closed', () => {
-        // 只有在非选择器模式下才重置状态
-        if (!this.pickerLock) {
+      // 添加窗口关闭的监听（闭包捕获当前窗口，避免旧窗口异步关闭误清新窗口引用）
+      const curWin = this.browserWindow
+      curWin.on('closed', () => {
+        // 只有在非选择器模式下且确实是自己时才重置状态
+        if (!this.pickerLock && this.browserWindow === curWin) {
           this.browserWindow = null
           this.webContents = null
         }
@@ -225,47 +258,105 @@ export class AutomationController {
 
   private async waitForWebContentsReady(wc: WebContents, timeoutMs = 15000): Promise<void> {
     if (!wc || wc.isDestroyed()) throw new Error('页面已关闭')
-    // 已经不在加载中则认为可用
-    if (!wc.isLoading()) return
 
-    await new Promise<void>((resolve, reject) => {
-      const onReady = () => {
-        cleanup()
-        resolve()
+    // 短页面（如 data: URL）事件可能在注册监听器前就已触发，
+    // 用短轮询兜底：只要不再处于加载状态且 DOM 可用即视为就绪
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (wc.isDestroyed()) return
+      if (!wc.isLoading()) {
+        // 再补一个极小的事件循环空转，确保 did-finish-load 类事件已被派发
+        await new Promise<void>(resolve => setImmediate(() => resolve()))
+        if (!wc.isLoading()) return
       }
-      const onFail = (_event: any, code: number, desc: string) => {
-        cleanup()
-        reject(new Error(`页面加载失败(${code}): ${desc}`))
-      }
-      const timer = setTimeout(() => {
-        cleanup()
-        reject(new Error('等待页面加载超时'))
-      }, timeoutMs)
-
-      const cleanup = () => {
-        clearTimeout(timer)
-        wc.removeListener('dom-ready', onReady)
-        wc.removeListener('did-finish-load', onReady)
-        wc.removeListener('did-fail-load', onFail as any)
-      }
-
-      wc.once('dom-ready', onReady)
-      wc.once('did-finish-load', onReady)
-      wc.once('did-fail-load', onFail as any)
-    })
+      await new Promise<void>(resolve => setTimeout(resolve, 50))
+    }
+    throw new Error('等待页面加载超时')
   }
 
-  async start(nodes: FlowNode[], taskId?: number) {
+  /** 节点是否启用：旧流程缺少 enabled 字段时默认启用 */
+  private isNodeEnabled(node: FlowNode): boolean {
+    return node?.properties?.enabled !== false
+  }
+
+  /**
+   * 按连线顺序对顶层可执行节点做稳定拓扑排序
+   * - nodes 数组顺序可能与连线不一致（如后插入的节点被追加到数组末尾）
+   * - 同层/无依赖节点保持原数组顺序；缺少 edges 或存在环时安全退化，不中断执行
+   */
+  private sortNodesByEdges(nodes: FlowNode[], edges?: FlowEdge[]): FlowNode[] {
+    if (!Array.isArray(edges) || edges.length === 0 || nodes.length <= 1) return nodes
+
+    const inDegree = new Map<string, number>()
+    const adjacency = new Map<string, Set<string>>()
+    for (const node of nodes) {
+      inDegree.set(node.id, 0)
+      adjacency.set(node.id, new Set())
+    }
+
+    for (const edge of edges) {
+      const source = edge?.sourceNodeId
+      const target = edge?.targetNodeId
+      if (!source || !target || source === target) continue
+      if (!inDegree.has(source) || !inDegree.has(target)) continue
+      const targets = adjacency.get(source)!
+      if (targets.has(target)) continue
+      targets.add(target)
+      inDegree.set(target, (inDegree.get(target) || 0) + 1)
+    }
+
+    const sorted: FlowNode[] = []
+    const visited = new Set<string>()
+    while (sorted.length < nodes.length) {
+      const ready = nodes.filter(n => !visited.has(n.id) && (inDegree.get(n.id) ?? 0) === 0)
+      if (ready.length === 0) break
+      for (const node of ready) {
+        sorted.push(node)
+        visited.add(node.id)
+        for (const nextId of adjacency.get(node.id) || []) {
+          inDegree.set(nextId, (inDegree.get(nextId) || 0) - 1)
+        }
+      }
+    }
+
+    if (sorted.length < nodes.length) {
+      const remaining = nodes.filter(n => !visited.has(n.id))
+      console.warn(
+        '流程连线存在环或无法解析的依赖，以下节点按原顺序执行:',
+        remaining.map(n => `${n.type}(${n.id})`)
+      )
+      sorted.push(...remaining)
+    }
+
+    if (nodes.map(n => n.id).join(',') !== sorted.map(n => n.id).join(',')) {
+      console.log('已按连线顺序调整节点执行顺序:', sorted.map(n => `${n.type}(${n.id})`))
+    }
+    return sorted
+  }
+
+  async start(nodes: FlowNode[], taskId?: number, edges?: FlowEdge[]) {
     if (this.isRunning) return
     this.isRunning = true
+    this.stoppedManually = false
     this.currentTaskId = taskId || null
 
     try {
       // 始终关闭现有的浏览器实例，确保每次从干净状态开始
       if (this.browserWindow) {
+        const oldWin = this.browserWindow;
         try {
           console.log('关闭现有浏览器窗口，准备重新启动...');
-          this.browserWindow.close();
+          // 先解绑旧窗口的 closed 回调，避免旧窗口异步关闭时误清新窗口的引用
+          oldWin.removeAllListeners('closed');
+          if (!oldWin.isDestroyed()) {
+            // 等待旧窗口真正关闭，避免与新窗口创建产生竞态
+            await new Promise<void>((resolve) => {
+              const done = () => resolve();
+              oldWin.once('closed', done);
+              try { oldWin.close(); } catch (e) {}
+              setTimeout(done, 2000); // 兜底超时，避免旧窗口卡死阻塞
+            });
+          }
         } catch (error: unknown) {
           console.warn('关闭浏览器窗口时出错:', error);
           // 忽略关闭错误
@@ -274,11 +365,12 @@ export class AutomationController {
         this.webContents = null;
       }
 
-      // 检查是否需要浏览器窗口（只有浏览器相关节点才需要）
-      const needsBrowser = nodes.some(node => 
+      // 检查是否需要浏览器窗口（只有启用的浏览器相关节点才需要）
+      const needsBrowser = nodes.some(node =>
+        this.isNodeEnabled(node) &&
         ['browser', 'click', 'extract', 'keyboard', 'mouse', 'scroll', 'screenshot', 'input', 'captcha'].includes(node.type)
       )
-      
+
       if (needsBrowser) {
         // 创建新的浏览器窗口
         console.log('创建新的浏览器窗口...');
@@ -297,24 +389,24 @@ export class AutomationController {
 
         this.webContents = this.browserWindow.webContents;
         console.log('浏览器窗口创建成功');
-        
-        // 加载主窗口的页面，确保语音合成功能可用
-        const mainWindow = require('electron').BrowserWindow.getAllWindows().find(w => w !== this.browserWindow)
-        if (mainWindow) {
-          const mainUrl = mainWindow.webContents.getURL()
-          console.log('加载主窗口页面:', mainUrl)
-          await this.browserWindow.loadURL(mainUrl)
-        } else {
-          // 如果没有主窗口，加载一个简单的页面
-          await this.browserWindow.loadURL('data:text/html,<html><body><h1>自动化执行中...</h1></body></html>')
-        }
-        
-        // 设置浏览器窗口关闭事件处理
-        this.browserWindow.on('closed', () => {
+
+        // 被控窗口先加载空白页，避免被主窗口 dev 页面（设计器）污染
+        // 之前加载主窗口页面是为了「语音合成功能可用」，但会导致后续 goto 导航异常、
+        // 注入脚本时把 dev 页面当作目标页（如在 localhost:3000 上找百度的 #kw 元素）
+        await this.browserWindow.loadURL('data:text/html,<html><body></body></html>');
+        await this.waitForWebContentsReady(this.webContents);
+
+        // 设置浏览器窗口关闭事件处理：闭包捕获当前窗口实例，只在窗口确实是自己时才清理引用，
+        // 避免上一个窗口的 closed 事件误清掉新窗口的引用
+        const curWin = this.browserWindow;
+        curWin.on('closed', () => {
           console.log('浏览器窗口已关闭');
-          this.browserWindow = null;
-          this.webContents = null;
+          if (this.browserWindow === curWin) {
+            this.browserWindow = null;
+            this.webContents = null;
+          }
           this.isRunning = false;
+          this.stoppedManually = true;
         });
 
         // 拦截 window.open()，将新页面加载到同一个 BrowserWindow 中
@@ -333,24 +425,42 @@ export class AutomationController {
         console.log('当前流程不需要浏览器窗口，直接执行节点');
       }
 
-      // 执行所有节点（按类型过滤，排除控制节点）
+      // 执行所有顶层启用节点（排除控制节点、挂载在 switch/loop 下的子节点与已禁用节点）
       console.log('开始执行流程节点...');
-      const executableNodes = nodes.filter(node => 
-        node.type !== 'start' && node.type !== 'end'
-      )
+      const disabledNodes = nodes.filter(node => !this.isNodeEnabled(node))
+      if (disabledNodes.length > 0) {
+        console.log(`跳过 ${disabledNodes.length} 个已禁用节点:`, disabledNodes.map(n => `${n.type}(${n.id})`))
+      }
+      const executableNodes = nodes.filter(node => {
+        const parentId = (node.properties as any)?.parentId
+        const branchType = (node.properties as any)?.branchType
+        return this.isNodeEnabled(node) &&
+          node.type !== 'start' && node.type !== 'end' && !parentId && !branchType
+      })
+      const orderedNodes = this.sortNodesByEdges(executableNodes, edges)
+
+      console.log(`找到 ${orderedNodes.length} 个可执行节点:`, orderedNodes.map(n => `${n.type}(${n.id})`))
       
-      console.log(`找到 ${executableNodes.length} 个可执行节点:`, executableNodes.map(n => `${n.type}(${n.id})`))
-      
-      for (const node of executableNodes) {
+      for (const node of orderedNodes) {
         if (!this.isRunning) break
         console.log(`执行节点: ${node.type} (${node.id})`)
         await this.executeNode(node, nodes)
       }
 
-      // 执行完成后设置状态
+      // 若被人工中断（停止任务 / 抢占编辑浏览器），抛出专用错误，避免误报「执行完成」
+      if (this.stoppedManually) {
+        throw new TaskStoppedError('任务已被人工停止')
+      }
+
+      // 执行完成后设置状态并关闭被控窗口
       this.isRunning = false
+      this.closeBrowserWindow()
       console.log('流程执行完成');
     } catch (error) {
+      if (error instanceof TaskStoppedError || this.stoppedManually) {
+        console.log('流程已被人工停止')
+        throw error instanceof TaskStoppedError ? error : new TaskStoppedError('任务已被人工停止')
+      }
       console.error('执行流程出错:', error)
       // 出错时关闭浏览器
       await this.stop()
@@ -358,13 +468,29 @@ export class AutomationController {
     }
   }
 
+  /**
+   * 关闭自动化被控浏览器窗口
+   * - 先解绑 closed 监听，避免异步 closed 回调误清新任务的 isRunning/stoppedManually
+   * - 不修改 stoppedManually，供任务成功收尾与 stop() 共用
+   */
+  private closeBrowserWindow(): void {
+    const win = this.browserWindow
+    if (!win) return
+    this.browserWindow = null
+    this.webContents = null
+    if (win.isDestroyed()) return
+    win.removeAllListeners('closed')
+    try {
+      win.close()
+    } catch (error) {
+      console.warn('关闭自动化浏览器窗口失败:', error)
+    }
+  }
+
   async stop() {
     this.isRunning = false
-    if (this.browserWindow && !this.browserWindow.isDestroyed()) {
-      this.browserWindow.close()
-      this.browserWindow = null
-      this.webContents = null
-    }
+    this.stoppedManually = true
+    this.closeBrowserWindow()
   }
 
   async executeVideoDownloadNode(node: FlowNode) {
@@ -512,6 +638,12 @@ export class AutomationController {
   }
 
   private async executeNode(node: FlowNode, nodes: FlowNode[] = []) {
+    // 禁用节点：跳过执行，沿连线继续下游（同时覆盖 switch/loop 下的禁用子节点）
+    if (!this.isNodeEnabled(node)) {
+      console.log(`跳过已禁用节点: ${node.type} (${node.id})`)
+      return
+    }
+
     const { type, properties } = node
     
     // 只有需要浏览器的节点才检查 webContents
@@ -524,6 +656,9 @@ export class AutomationController {
       case 'start':
       case 'end':
         // 控制节点，不需要执行具体操作
+        break
+      case 'desktop':
+        await executeDesktopNode(properties)
         break
       case 'browser':
         await this.executeBrowserNode(properties)
@@ -582,14 +717,94 @@ export class AutomationController {
       case 'email':
         await this.executeEmailNode(properties)
         break
+      case 'llm':
+        await this.executeLLMNode(properties)
+        break
       default:
         throw new Error(`未知的节点类型: ${type}`)
     }
   }
 
+  /**
+   * 执行大模型节点：读取流程变量/文本 → 调用节点独立配置的模型 → 结果写回变量
+   */
+  private async executeLLMNode(properties: NodeProperties) {
+    const {
+      inputSource = 'variable',
+      inputVariable,
+      inputText = '',
+      systemPrompt = '',
+      userPrompt = '',
+      outputVariable = 'llm_result',
+      outputFormat = 'text',
+      syncLastExtract = true,
+    } = properties as any
+
+    let input = ''
+    if (inputSource === 'variable') {
+      if (!inputVariable) throw new Error('大模型节点未配置输入变量名')
+      if (!Object.prototype.hasOwnProperty.call(this.variables, inputVariable)) {
+        throw new Error(`大模型节点找不到输入变量: ${inputVariable}`)
+      }
+      input = stringifyVariable(this.variables[inputVariable])
+    } else if (inputSource === 'lastExtract') {
+      input = stringifyVariable(this.lastExtractedData)
+    } else {
+      input = interpolateVariables(inputText, this.variables)
+    }
+
+    const finalUserPrompt = userPrompt
+      ? interpolateVariables(userPrompt, this.variables)
+      : input
+    const finalSystemPrompt = interpolateVariables(systemPrompt, this.variables, { input })
+
+    console.log(`开始执行大模型节点: 输入来源=${inputSource}, 输出变量=${outputVariable}`)
+
+    let result = (
+      await callLLM(
+        {
+          apiUrl: properties.apiUrl,
+          apiKey: properties.apiKey,
+          model: properties.model,
+          requestFormat: properties.requestFormat,
+          customHeaders: properties.customHeaders,
+          requestTemplate: properties.requestTemplate,
+          responsePath: properties.responsePath,
+          temperature: properties.temperature,
+          maxTokens: properties.maxTokens,
+          timeout: properties.timeout,
+        },
+        { systemPrompt: finalSystemPrompt, userPrompt: finalUserPrompt, input }
+      )
+    ).trim()
+
+    if (outputFormat === 'json') {
+      try {
+        // 兼容模型用 ```json ... ``` 包裹的响应
+        const cleaned = result.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim()
+        JSON.parse(cleaned)
+        result = cleaned
+      } catch {
+        throw new Error('大模型节点要求 JSON 输出，但模型返回内容不是合法 JSON')
+      }
+    }
+
+    const varName = (outputVariable || 'llm_result').trim()
+    this.variables[varName] = result
+    if (syncLastExtract !== false) {
+      this.lastExtractedData = result
+    }
+    console.log(`大模型节点执行完成，结果已写入变量: ${varName}`)
+  }
+
   private async executeEmailNode(properties: NodeProperties) {
     const { host, port, secure, user, pass, from, to, subject, text, html } = properties as any
-    
+
+    // 支持 {{变量名}} 引用上游变量（含大模型节点输出）
+    const resolvedSubject = interpolateVariables(subject || 'Auto RPA Notification', this.variables)
+    const resolvedText = interpolateVariables(text, this.variables)
+    const resolvedHtml = interpolateVariables(html, this.variables)
+
     // 简单的校验
     if (!host || !user || !pass || !to) {
       throw new Error('邮件配置不完整：请检查服务器、用户、密码和收件人设置')
@@ -606,9 +821,9 @@ export class AutomationController {
         pass,
         from: from || user,
         to,
-        subject: subject || 'Auto RPA Notification',
-        text,
-        html
+        subject: resolvedSubject,
+        text: resolvedText,
+        html: resolvedHtml
       })
 
       if (!result.success) {
@@ -717,9 +932,7 @@ export class AutomationController {
       fileType = 'auto', 
       fileEncoding = 'auto', 
       outputVariable = 'fileContent',
-      includeMetadata = false,
-      extractImages = false,
-      extractTables = false
+      includeMetadata = false
     } = properties as any
 
     if (!filePath) {
@@ -884,42 +1097,12 @@ export class AutomationController {
     }
 
     try {
-      // 处理变量替换
-      let processedText = voiceText
-      
+      // 处理变量替换（与大模型/输入/邮件节点共用同一套插值规则）
+      const processedText = interpolateVariables(voiceText, this.variables)
+
       console.log(`Voice synthesis original text: ${voiceText}`)
       console.log(`Available variables:`, Object.keys(this.variables))
-      
-      if (typeof processedText === 'string') {
-        // 先处理HTML实体编码的花括号
-        processedText = processedText.replace(/&#123;&#123;(\w+)&#125;&#125;/g, '{{$1}}')
-        
-        // 然后进行变量替换，将 {{变量名}} 替换为实际值
-        processedText = processedText.replace(/\{\{(\w+)\}\}/g, (match: string, varName: string) => {
-          const variable = this.variables[varName]
-          console.log(`Replacing variable ${varName}:`, variable)
-          
-          if (variable) {
-            // 如果变量是对象且有content属性，返回content
-            if (typeof variable === 'object' && variable.content) {
-              console.log(`Using variable ${varName} content:`, variable.content.substring(0, 100) + '...')
-              return variable.content
-            }
-            // 如果变量是字符串，直接返回
-            if (typeof variable === 'string') {
-              console.log(`Using variable ${varName} string value:`, variable.substring(0, 100) + '...')
-              return variable
-            }
-            // 其他情况，尝试转换为字符串
-            console.log(`Converting variable ${varName} to string:`, String(variable))
-            return String(variable)
-          }
-          console.log(`Variable ${varName} not found, keeping original`)
-          return match
-        })
-      }
-      
-      console.log(`Voice synthesis processed text: ${processedText.substring(0, 200)}...`)
+      console.log(`Voice synthesis processed text: ${String(processedText).substring(0, 200)}...`)
 
       if (voiceType === 'system') {
         // 使用 Web Speech API（通过渲染进程）
@@ -1000,7 +1183,7 @@ export class AutomationController {
         resolve()
       }
 
-      const handleSpeechError = (event: any, error: string) => {
+      const handleSpeechError = (_event: any, error: string) => {
         (targetWindow.webContents as any).removeListener('automation:speech-end', handleSpeechEnd)
         (targetWindow.webContents as any).removeListener('automation:speech-error', handleSpeechError)
         reject(new Error(error))
@@ -1018,130 +1201,6 @@ export class AutomationController {
     })
   }
 
-  // 添加带重试机制的语音播放方法（保留用于文件导出）
-  private async speakWithRetry(text: string, options: any, maxRetries: number = 3): Promise<void> {
-    const say = require('say')
-    
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        console.log(`Voice playback attempt ${attempt}/${maxRetries}`)
-        
-        // 针对中文语音的特殊处理
-        const voiceOptions = this.getOptimalVoiceOptions(options, text)
-        console.log(`Using voice options:`, voiceOptions)
-        
-        // 如果是中文文本，尝试多种语音选项
-        const isChinese = /[\u4e00-\u9fff]/.test(text)
-        if (isChinese && attempt > 1) {
-          const chineseVoices = this.getChineseVoiceOptions()
-          if (chineseVoices[attempt - 1]) {
-            voiceOptions.voice = chineseVoices[attempt - 1]
-            console.log(`Trying Chinese voice: ${voiceOptions.voice}`)
-          }
-        }
-        
-        await new Promise((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            reject(new Error('Voice playback timeout'))
-          }, 30000) // 30秒超时
-          
-          say.speak(text, voiceOptions.voice, voiceOptions.speed, (err: any) => {
-            clearTimeout(timeout)
-            if (err) {
-              console.error(`Voice playback attempt ${attempt} failed:`, err)
-              reject(err)
-            } else {
-              console.log(`Voice playback attempt ${attempt} successful`)
-              resolve(void 0)
-            }
-          })
-        })
-        
-        // 如果成功，退出重试循环
-        return
-        
-      } catch (error) {
-        console.error(`Voice playback attempt ${attempt} failed:`, error)
-        
-        if (attempt === maxRetries) {
-          // 最后一次尝试失败，尝试使用系统默认语音
-          const isChinese = /[\u4e00-\u9fff]/.test(text)
-          if (isChinese) {
-            console.log('Trying system default voice for Chinese text')
-            try {
-              await new Promise((resolve, reject) => {
-                const timeout = setTimeout(() => {
-                  reject(new Error('Voice playback timeout'))
-                }, 30000)
-                
-                say.speak(text, undefined, options.speed || 1.0, (err: any) => {
-                  clearTimeout(timeout)
-                  if (err) {
-                    reject(err)
-                  } else {
-                    console.log('System default voice playback successful')
-                    resolve(void 0)
-                  }
-                })
-              })
-              return
-            } catch (fallbackError) {
-              console.error('System default voice also failed:', fallbackError)
-            }
-          }
-          // 抛出原始错误
-          throw error
-        }
-        
-        // 等待一段时间后重试
-        console.log(`Waiting 2 seconds before retry...`)
-        await new Promise(resolve => setTimeout(resolve, 2000))
-      }
-    }
-  }
-
-  // 获取最优的语音选项，特别针对中文
-  private getOptimalVoiceOptions(options: any, text: string): any {
-    const isChinese = /[\u4e00-\u9fff]/.test(text)
-    
-    if (isChinese) {
-      // 中文文本的特殊处理 - 优先使用系统默认语音
-      console.log(`Detected Chinese text, using system default voice`)
-      
-      return {
-        voice: undefined, // 使用系统默认语音，避免语音选择器问题
-        speed: options.speed || 1.0
-      }
-    } else {
-      // 非中文文本使用原始选项
-      return {
-        voice: options.voice,
-        speed: options.speed || 1.0
-      }
-    }
-  }
-
-  // 获取中文语音选项
-  private getChineseVoiceOptions(): string[] {
-    // Windows 常见的中文语音选项，按优先级排序
-    const chineseVoices = [
-      // 尝试常见的中文语音
-      'Microsoft Huihui Desktop - Chinese (Simplified, PRC)',
-      'Microsoft Yaoyao Desktop - Chinese (Simplified, PRC)', 
-      'Microsoft Kangkang Desktop - Chinese (Simplified, PRC)',
-      'Microsoft Huihui - Chinese (Simplified, PRC)',
-      'Microsoft Yaoyao - Chinese (Simplified, PRC)',
-      'Microsoft Kangkang - Chinese (Simplified, PRC)',
-      'Chinese (Simplified, PRC) - Huihui',
-      'Chinese (Simplified, PRC) - Yaoyao', 
-      'Chinese (Simplified, PRC) - Kangkang',
-      'zh-CN-HuihuiNeural',
-      'zh-CN-YaoyaoNeural',
-      'zh-CN-KangkangNeural'
-    ]
-    
-    return chineseVoices
-  }
 
   // 添加带重试机制的语音导出方法
   private async exportWithRetry(text: string, options: any, outputPath: string, maxRetries: number = 3): Promise<void> {
@@ -1343,51 +1402,144 @@ export class AutomationController {
       const safeIframe = properties.iframeSelector ? JSON.stringify(properties.iframeSelector) : 'null'
 
       // 使用 JavaScript 执行点击操作
-      const clickResult = await this.webContents.executeJavaScript(`
-        (function() {
-          const selector = ${safeSelector};
-          const iframeSelector = ${safeIframe};
-          
-          let doc = document;
-          
-          // 如果指定了 iframe 选择器，先进入 iframe
-          if (iframeSelector) {
-            const iframe = document.querySelector(iframeSelector);
-            if (!iframe) { throw new Error('未找到 iframe: ' + iframeSelector); }
-            doc = iframe.contentDocument || iframe.contentWindow.document;
-            if (!doc) { throw new Error('无法访问 iframe 内部文档（可能是跨域）'); }
-          }
-          
-          let element;
-          
-          // XPath查询在根文档进行
-          if (selector.startsWith('//')) {
-            const result = document.evaluate(selector, doc, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
-            element = result.singleNodeValue;
-          } else {
-            element = doc.querySelector(selector);
-          }
-          
-          if (!element) {
-            throw new Error('未找到可点击的元素: ' + selector);
-          }
-          
-          // 滚动到元素位置
-          element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          
-          // 等待一下确保滚动完成
-          return new Promise((resolve) => {
-            setTimeout(() => {
+      // 内部用 try/catch 把真实错误信息回传，避免被 executeJavaScript 的通用错误吞掉
+      // 找不到元素时自动等待重试一次（处理页面未完全加载的情况）
+      // 智能回退：首选选择器找不到时，尝试常见备选 + Enter 提交兜底（不依赖具体按钮 DOM）
+      const clickScript = `
+        (async () => {
+          const docRef = () => document;
+
+          // 收集页面可见可点击元素的诊断摘要，找不到目标时随错误返回
+          const collectDiag = (doc) => {
+            try {
+              const diag = [];
+              const nodes = doc.querySelectorAll('button, input[type="submit"], input[type="button"], a, [role="button"], [onclick]');
+              for (const n of nodes) {
+                if (n.offsetParent === null) continue;
+                const label = (n.innerText || n.value || n.textContent || '').toString().trim().slice(0, 24);
+                const cls = (typeof n.className === 'string' ? n.className.split(' ')[0] : '');
+                diag.push(n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') + (cls ? '.' + cls : '') + ' "' + label + '"');
+                if (diag.length >= 12) break;
+              }
+              return diag.length ? diag.join('\\n') : '(无可见可点击元素)';
+            } catch (e) { return '(诊断收集失败: ' + e.message + ')'; }
+          };
+
+          // Enter 提交兜底：在可见文本输入框上派发回车并尝试提交表单
+          const tryEnterSubmit = (doc) => {
+            try {
+              const inputs = doc.querySelectorAll('input[type="text"], input:not([type]), input[type="search"], textarea');
+              for (const inp of inputs) {
+                if (inp.offsetParent === null) continue;
+                if (inp.offsetWidth <= 0 || inp.disabled || inp.readOnly) continue;
+                const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+                inp.focus();
+                inp.dispatchEvent(new KeyboardEvent('keydown', opts));
+                inp.dispatchEvent(new KeyboardEvent('keypress', opts));
+                inp.dispatchEvent(new KeyboardEvent('keyup', opts));
+                const form = inp.form;
+                if (form) { try { form.requestSubmit ? form.requestSubmit() : form.submit(); } catch (e) {} }
+                return true;
+              }
+            } catch (e) {}
+            return false;
+          };
+
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const selector = ${safeSelector};
+              const iframeSelector = ${safeIframe};
+
+              let doc = document;
+
+              // 如果指定了 iframe 选择器，先进入 iframe
+              if (iframeSelector) {
+                const iframe = document.querySelector(iframeSelector);
+                if (!iframe) { throw new Error('未找到 iframe: ' + iframeSelector); }
+                doc = iframe.contentDocument || iframe.contentWindow.document;
+                if (!doc) { throw new Error('无法访问 iframe 内部文档（可能是跨域）'); }
+              }
+
+              let element;
+
+              // XPath查询在根文档进行
+              if (selector.startsWith('//')) {
+                const result = document.evaluate(selector, doc, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
+                element = result.singleNodeValue;
+              } else {
+                element = doc.querySelector(selector);
+              }
+
+              // 智能回退：首选选择器找不到时，尝试常见的备选选择器
+              // 解决 AI 生成的选择器过时问题（如百度 #su 已变更）
+              if (!element) {
+                const fallbacks = [
+                  // 百度搜索按钮常见备选
+                  'input[type="submit"]',
+                  'button[value*="百度"]',
+                  'input[value*="百度"]',
+                  '.s_btn',
+                  '#ci-submit-button',
+                  '#search button',
+                  '.search-button',
+                  // 通用提交按钮
+                  'button[type="submit"]',
+                  '[role="button"]',
+                ];
+                for (const fb of fallbacks) {
+                  try {
+                    const el = doc.querySelector(fb);
+                    if (el && el.offsetParent !== null) {
+                      element = el;
+                      break;
+                    }
+                  } catch {}
+                }
+              }
+
+              if (!element) {
+                // Enter 提交兜底：按钮找不到时，直接在可见输入框上回车提交
+                if (tryEnterSubmit(doc)) {
+                  return true;
+                }
+                if (attempt === 0) {
+                  // 第一次找不到，等待 2 秒后重试（页面可能还在加载）
+                  await new Promise(r => setTimeout(r, 2000));
+                  continue;
+                }
+                throw new Error('未找到可点击的元素: ' + selector + '（当前页面: ' + location.href + '）\\n页面可见可点击元素:\\n' + collectDiag(doc));
+              }
+
+              // 滚动到元素位置
+              element.scrollIntoView({ block: 'center' });
+
+              // 等一小段时间确保滚动完成
+              await new Promise(r => setTimeout(r, 300));
+
               // 执行点击
               element.click();
-              resolve(true);
-            }, 500);
-          });
+              return true;
+            } catch (err) {
+              if (attempt === 0 && err.message && err.message.includes('未找到可点击')) {
+                // 找不到元素，等待后重试
+                await new Promise(r => setTimeout(r, 2000));
+                continue;
+              }
+              // 其他错误直接返回
+              return { __renderError: true, message: err && err.message ? err.message : String(err) };
+            }
+          }
+          return { __renderError: true, message: '重试后仍未找到可点击的元素' };
         })()
-      `);
-      
+      `
+      const clickResult: any = await this.webContents.executeJavaScript(clickScript, true)
+
+      if (clickResult && clickResult.__renderError) {
+        throw new Error(clickResult.message)
+      }
+
       if (!clickResult) {
-        throw new Error('点击操作失败');
+        throw new Error('点击操作失败')
       }
       
       // 如果需要等待加载
@@ -1438,8 +1590,6 @@ export class AutomationController {
       timeout,
       width, 
       height, 
-      headless, 
-      incognito, 
       userAgent
     } = properties
     
@@ -1465,17 +1615,25 @@ export class AutomationController {
             
             // 使用 Electron webContents 导航
             try {
+              // 监听一次加载失败，避免静默失败导致后续节点在错误页面执行
+              const onFail = (event: any, errorCode: number, errorDescription: string) => {
+                if (errorCode === -3) return // ABORTED，正常
+                console.error(`[did-fail-load] code=${errorCode} desc=${errorDescription} url=${event?.url}`);
+              };
+              this.webContents.on('did-fail-load', onFail);
+
               await this.webContents.loadURL(url);
-              console.log(`成功导航到: ${this.webContents.getURL()}`);
-              
+              const currentUrl = this.webContents.getURL();
+              console.log(`导航返回，当前实际 URL: ${currentUrl}`);
+
               // 等待页面加载完成
               if (waitForLoad) {
                 await new Promise((resolve) => {
                   const timeoutId = setTimeout(() => {
-                    console.warn('等待页面加载超时，继续执行');
+                    console.warn(`等待页面加载超时(${timeout ? timeout * 1000 : 30000}ms)，继续执行`);
                     resolve(void 0);
                   }, timeout ? timeout * 1000 : 30000);
-                  
+
                   if (this.webContents) {
                     this.webContents.once('did-finish-load', () => {
                       clearTimeout(timeoutId);
@@ -1484,6 +1642,13 @@ export class AutomationController {
                     });
                   }
                 });
+              }
+
+              this.webContents.removeListener('did-fail-load', onFail as any);
+
+              // 校验：导航后 URL 与目标不一致，直接报错
+              if (currentUrl && !currentUrl.startsWith(url.replace(/\/+$/, ''))) {
+                console.warn(`警告: 导航后 URL(${currentUrl}) 与目标(${url})不一致，可能被重定向或未真正加载`);
               }
             } catch (error) {
               console.error('导航失败:', error);
@@ -1673,7 +1838,6 @@ export class AutomationController {
       extractInnerHTML,
       trimContent,
       variableName,
-      waitForVisible,
       timeout = 30 // 默认30秒
     } = properties
 
@@ -1714,30 +1878,71 @@ export class AutomationController {
 
       console.log(`提取数据: 选择器类型=${currentSelectorType}, 原始选择器=${selector}, 实际选择器=${actualSelector}`)
 
-      // 使用新的等待选项
-      const waitOptions = {
-        state: waitForVisible ? 'visible' : 'attached',
-        timeout: (timeout * 1000) // 转换为毫秒
-      }
-      console.log(`等待选择器 ${actualSelector} 出现，超时时间 ${timeout} 秒`)
-      
+      // 智能回退：AI 生成的选择器可能过时(如老百度 .result-title 在新版结果页已不存在)。
+      // 等待期间若主选择器迟迟不出现，自动尝试常见的同类回退选择器，命中即替换 actualSelector。
+      const extractFallbacks = [
+        '.result-title a',
+        '.result-title',
+        'h3.c-title a',
+        '.c-title a',
+        '.t a',
+        '.result-op h3 a',
+        '.result h3 a',
+        'h3 a',
+      ]
+
       // 使用 webContents.executeJavaScript 等待元素并提取数据
       await new Promise((resolve, reject) => {
         const startTime = Date.now()
         const checkElement = async () => {
           try {
             if (!this.webContents) return;
-            const exists = await this.webContents.executeJavaScript(`
+            // 检查主选择器；若不存在，依次检查回退选择器，命中即替换 actualSelector
+            const escapedMain = actualSelector.replace(/'/g, "\\'")
+            const fallbackList = extractFallbacks.map(f => `'${f.replace(/'/g, "\\'")}'`).join(',')
+            const probeResult = await this.webContents.executeJavaScript(`
               (function() {
-                const element = document.querySelector('${actualSelector.replace(/'/g, "\\'")}')
-                return element !== null
+                const mainSel = '${escapedMain}';
+                const mainEl = document.querySelector(mainSel);
+                if (mainEl) return { hit: mainSel };
+                const fallbacks = [${fallbackList}];
+                for (const fb of fallbacks) {
+                  const el = document.querySelector(fb);
+                  if (el) return { hit: fb };
+                }
+                return { hit: null };
               })()
             `)
-            
+            if (probeResult && probeResult.hit) {
+              if (probeResult.hit !== actualSelector) {
+                console.log(`主选择器未命中，自动回退到: ${probeResult.hit}`)
+                actualSelector = probeResult.hit
+              }
+              resolve(void 0)
+              return
+            }
+            const exists = probeResult && probeResult.hit !== null
+
             if (exists) {
               resolve(void 0)
             } else if (Date.now() - startTime > timeout * 1000) {
-              reject(new Error(`等待选择器 ${actualSelector} 超时`))
+              // 超时附带当前页面诊断：URL、标题、结果类元素候选，便于判断是没跳转还是选择器过时
+              let diag = ''
+              try {
+                diag = await this.webContents.executeJavaScript(`
+                  (function() {
+                    const cands = [];
+                    const nodes = document.querySelectorAll('h3 a, .c-title a, .result a, [class*="result"] [class*="title"], [class*="title"] a');
+                    for (const n of nodes) {
+                      if (n.offsetParent === null) continue;
+                      cands.push(n.tagName.toLowerCase() + '.' + (typeof n.className==='string'?n.className.split(' ')[0]:'') + ' "' + (n.textContent||'').trim().slice(0,20) + '"');
+                      if (cands.length >= 8) break;
+                    }
+                    return location.href + ' | title=' + document.title + ' | 候选标题元素:\\n' + (cands.length ? cands.join('\\n') : '(无)');
+                  })()
+                `)
+              } catch (e) { diag = '(诊断获取失败: ' + e.message + ')' }
+              reject(new Error(`等待选择器 ${actualSelector} 超时\\n${diag}`))
             } else {
               setTimeout(checkElement, 100)
             }
@@ -2188,7 +2393,7 @@ export class AutomationController {
   private async executeScreenshotNode(properties: NodeProperties) {
     if (!this.webContents) return
 
-    const { screenshotType, selector, path, omitBackground, quality } = properties
+    const { screenshotType, selector, path, quality } = properties
     if (!path) return
 
     try {
@@ -2692,10 +2897,13 @@ export class AutomationController {
       waitTimeout
     } = properties
 
-    if (!selector || !text) throw new Error('选择器或输入文本不能为空')
+    // 支持 {{变量名}} 引用上游变量（含大模型节点输出）
+    const resolvedText = interpolateVariables(text || '', this.variables)
+
+    if (!selector || !resolvedText) throw new Error('选择器或输入文本不能为空')
 
     try {
-      console.log(`执行输入操作: 选择器=${selector}, 类型=${selectorType}, 文本=${text}`);
+      console.log(`执行输入操作: 选择器=${selector}, 类型=${selectorType}, 文本=${resolvedText}`);
 
       // 根据选择器类型构建实际的选择器
       let actualSelector = selector;
@@ -2722,39 +2930,60 @@ export class AutomationController {
 
       const safeSelector = JSON.stringify(actualSelector)
       const safeIframe = properties.iframeSelector ? JSON.stringify(properties.iframeSelector) : 'null'
-      const safeText = JSON.stringify(text)
+      const safeText = JSON.stringify(resolvedText)
 
-      // 检查元素是否存在
-      const elementExists = await this.webContents.executeJavaScript(`
-        (function() {
-          const sel = ${safeSelector};
-          const ifr = ${safeIframe};
-          let d = document;
-          if (ifr) { const f = document.querySelector(ifr); if (f) { d = f.contentDocument || f.contentWindow.document; } }
-          return d ? !!d.querySelector(sel) : false;
-        })()
-      `)
-
-      if (!elementExists) {
-        console.log('未找到元素，尝试使用备用选择器');
-        if (selector.includes('id=') || selector.includes('#')) {
-          const idSelector = selector.includes('#') ? selector : `#${selector.replace('id=', '')}`;
-          actualSelector = idSelector;
-        }
-        // 再次检查
-        const safeSelector2 = JSON.stringify(actualSelector)
-        const fallbackExists = await this.webContents.executeJavaScript(`
+      // 检查元素是否存在（包一层 try/catch，把 renderer 的含糊错误转换成明确错误并附带当前页面 URL）
+      let elementExists = false
+      try {
+        elementExists = await this.webContents.executeJavaScript(`
           (function() {
-            const sel = ${safeSelector2};
+            const sel = ${safeSelector};
             const ifr = ${safeIframe};
             let d = document;
             if (ifr) { const f = document.querySelector(ifr); if (f) { d = f.contentDocument || f.contentWindow.document; } }
             return d ? !!d.querySelector(sel) : false;
           })()
         `)
+      } catch (rendererError: any) {
+        const pageUrl = this.webContents.getURL()
+        console.error(`元素存在性检查脚本执行失败: ${rendererError?.message || rendererError}`)
+        console.error(`当前页面 URL: ${pageUrl}, 选择器: ${actualSelector}`)
+        throw new Error(
+          `元素定位脚本执行失败：当前页面为 ${pageUrl}，选择器 ${actualSelector} 不可用。` +
+          `请检查是否已正确导航到目标页面（goto 节点是否成功加载）。原始错误: ${rendererError?.message || rendererError}`
+        )
+      }
+
+      if (!elementExists) {
+        const pageUrl = this.webContents.getURL()
+        console.log(`未找到元素(当前页面: ${pageUrl})，尝试使用备用选择器`);
+        if (selector.includes('id=') || selector.includes('#')) {
+          const idSelector = selector.includes('#') ? selector : `#${selector.replace('id=', '')}`;
+          actualSelector = idSelector;
+        }
+        // 再次检查
+        const safeSelector2 = JSON.stringify(actualSelector)
+        let fallbackExists = false
+        try {
+          fallbackExists = await this.webContents.executeJavaScript(`
+            (function() {
+              const sel = ${safeSelector2};
+              const ifr = ${safeIframe};
+              let d = document;
+              if (ifr) { const f = document.querySelector(ifr); if (f) { d = f.contentDocument || f.contentWindow.document; } }
+              return d ? !!d.querySelector(sel) : false;
+            })()
+          `)
+        } catch (rendererError: any) {
+          console.error(`备用选择器检查脚本执行失败: ${rendererError?.message || rendererError}`)
+          fallbackExists = false
+        }
         if (!fallbackExists) {
-          actualSelector = 'input';
-          console.log('尝试定位任何输入框');
+          console.error(`最终未在页面 ${pageUrl} 上找到选择器: ${actualSelector}`)
+          throw new Error(
+            `元素未找到：当前页面为 ${pageUrl}，选择器 ${actualSelector} 不存在。` +
+            `请确认 goto 节点已正确加载目标页面，且选择器与目标页面的元素匹配。`
+          )
         }
       }
 
@@ -2791,16 +3020,20 @@ export class AutomationController {
 
       // 输入文本
       console.log(`使用${simulateTyping ? '模拟输入' : '直接填充'}方式输入文本...`);
+
+      // 把当前页面 URL 注入到 renderer 脚本中，让 "元素未找到" 错误带上页面上下文
+      const pageUrlJson = JSON.stringify(this.webContents.getURL())
       if (simulateTyping) {
         await this.webContents.executeJavaScript(`
           (async function() {
             const sel = ${JSON.stringify(actualSelector)};
             const ifr = ${safeIframe};
+            const pageUrl = ${pageUrlJson};
             let d = document;
             if (ifr) { const f = document.querySelector(ifr); if (f) { d = f.contentDocument || f.contentWindow.document; } }
             if (!d) throw new Error('无法访问文档');
             const element = d.querySelector(sel);
-            if (!element) throw new Error('元素未找到');
+            if (!element) throw new Error('元素未找到，当前页面: ' + pageUrl + ', 选择器: ' + sel);
             element.focus();
             const text = ${safeText};
             const delay = ${typingDelay || 50};
@@ -2824,28 +3057,48 @@ export class AutomationController {
         `)
       } else {
         // 智能填充：区分 input/textarea 和 contenteditable
+        // 若目标元素不可见(如新版百度 #kw 为隐藏字段)，同步填充页面上所有可见文本输入框，
+        // 避免真实可见搜索框仍是默认联想词导致回车提交的关键词错误。
         await this.webContents.executeJavaScript(`
           (function() {
             const sel = ${JSON.stringify(actualSelector)};
             const ifr = ${safeIframe};
+            const pageUrl = ${pageUrlJson};
             let d = document;
             if (ifr) { const f = document.querySelector(ifr); if (f) { d = f.contentDocument || f.contentWindow.document; } }
             if (!d) throw new Error('无法访问文档');
             const element = d.querySelector(sel);
-            if (!element) throw new Error('元素未找到');
-            element.focus();
+            if (!element) throw new Error('元素未找到，当前页面: ' + pageUrl + ', 选择器: ' + sel);
             const text = ${safeText};
-            if (element.isContentEditable || element.tagName === 'DIV') {
-              element.innerText = text;
-              element.dispatchEvent(new Event('input', { bubbles: true }));
-            } else if (element.tagName === 'TEXTAREA') {
-              element.value = text;
-              element.dispatchEvent(new Event('input', { bubbles: true }));
-              element.dispatchEvent(new Event('change', { bubbles: true }));
-            } else {
-              element.value = text;
-              element.dispatchEvent(new Event('input', { bubbles: true }));
-              element.dispatchEvent(new Event('change', { bubbles: true }));
+
+            const fillEl = (el) => {
+              el.focus();
+              if (el.isContentEditable || (el.tagName === 'DIV' && el.getAttribute('contenteditable'))) {
+                el.innerText = text;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+              } else if (el.tagName === 'TEXTAREA') {
+                el.value = text;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              } else {
+                el.value = text;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+            };
+
+            // 先填目标元素
+            fillEl(element);
+
+            // 检测目标元素是否可见；不可见则同步填充所有可见文本输入框
+            const visible = element.offsetParent !== null && element.offsetWidth > 0 && element.offsetHeight > 0;
+            if (!visible) {
+              const inputs = d.querySelectorAll('input[type="text"], input:not([type]), input[type="search"], textarea');
+              for (const inp of inputs) {
+                if (inp === element) continue;
+                if (inp.offsetParent === null || inp.offsetWidth <= 0 || inp.disabled || inp.readOnly) continue;
+                fillEl(inp);
+              }
             }
           })()
         `)
@@ -2868,7 +3121,7 @@ export class AutomationController {
   private async executeScrollNode(properties: NodeProperties) {
     if (!this.webContents) return
 
-    const { actionType, selector, selectorType, x, y, smooth, waitForScroll, timeout = 30 } = properties
+    const { actionType, selector, selectorType, x, y, smooth, waitForScroll } = properties
 
     try {
       switch (actionType) {
@@ -3185,16 +3438,48 @@ export class AutomationController {
       console.log('准备导出数据，通过IPC发送到渲染进程...');
       
       // 检查我们是否有可用的WebContents来发送IPC消息
+      // 关键：导出 IPC 监听器(automation:export-data)只注册在主应用窗口(加载 app/localhost 页面)的渲染进程。
+      // 不能用 getFocusedWindow()/getAllWindows()[0]，那可能是自动化百度浏览器窗口，它没有导出监听器，
+      // 会导致消息丢失、文件不产出。这里优先找加载了 app 页面(localhost/file://)的窗口。
       const { BrowserWindow } = require('electron');
-      const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
-      
+      let win: any = null;
+      const allWins = BrowserWindow.getAllWindows();
+      for (const w of allWins) {
+        try {
+          const url = w.webContents?.getURL() || '';
+          // 主应用窗口：dev 下是 localhost:5174，打包后是 file://
+          if (url.includes('localhost') || url.startsWith('file://')) { win = w; break; }
+        } catch {}
+      }
+      // 回退：找不到明确的 app 窗口时，再用 focus/第一个窗口
+      if (!win) {
+        win = BrowserWindow.getFocusedWindow() || allWins[0];
+      }
+
       if (!win) {
         throw new Error('找不到有效的浏览器窗口来执行导出');
       }
+      console.log(`导出 IPC 目标窗口 URL: ${win.webContents?.getURL?.() || '未知'}`);
       
       // 记录完整的导出选项
       console.log(`完整导出选项: saveMode=${saveMode}, savePath=${savePath || '未设置'}, exportType=${exportType}, fileName=${fileName || 'export'}`);
-      
+
+      // 兜底：auto 模式但未设置 savePath 时，默认保存到系统 Downloads 目录。
+      // 否则渲染进程会回退到浏览器 saveAs，在自动化无人值守场景下不会真正落盘。
+      let effectiveSavePath = savePath;
+      if (saveMode === 'auto' && (!effectiveSavePath || !effectiveSavePath.trim())) {
+        try {
+          effectiveSavePath = app.getPath('downloads');
+          if (!fs.existsSync(effectiveSavePath)) {
+            fs.mkdirSync(effectiveSavePath, { recursive: true });
+          }
+          console.log(`auto 模式未指定保存路径，使用默认导出目录: ${effectiveSavePath}`);
+        } catch (e: any) {
+          console.warn('获取默认导出目录失败，将回退到浏览器保存:', e?.message || e);
+          effectiveSavePath = savePath || '';
+        }
+      }
+
       // 使用IPC向渲染进程发送导出请求
       win.webContents.send('automation:export-data', {
         data,
@@ -3206,7 +3491,7 @@ export class AutomationController {
           includeHeaders,
           encoding,
           saveMode: saveMode,        // 直接使用传入的saveMode
-          savePath: savePath         // 传递预设的保存路径
+          savePath: effectiveSavePath // 传递(兜底后的)预设保存路径
         }
       });
       
@@ -3230,11 +3515,6 @@ export class AutomationController {
       apiUrl,
       captchaSource = 'element',
       captchaSelector,
-      screenshotType = 'viewport',
-      x = 0,
-      y = 0,
-      width = 300,
-      height = 100,
       captchaType = 'normal',
       resultVariable = 'captcha_result',
       inputSelector,

@@ -39,5 +39,7 @@
     "src/**/*.tsx",
     "src/**/*.vue"
   ],
-  "references": [{ "path": "./tsconfig.node.json" }]
+  "exclude": [
+    "src/components/DraggableComponent.tsx"
+  ]
 } 

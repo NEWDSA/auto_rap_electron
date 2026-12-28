@@ -60,7 +60,7 @@ export class LicenseManager {
     }
   }
   // 验证许可证（严格模式：必须有有效许可证）
-  async validateLicense(licenseKey?: string): Promise<LicenseInfo> {
+  async validateLicense(_licenseKey?: string): Promise<LicenseInfo> {
     // 暂时跳过验证
     return {
       valid: true,

@@ -3,5 +3,9 @@ allowBuilds:
   core-js: true
   electron: true
   esbuild: true
+  koffi: true
+  onnxruntime-node: true
+  protobufjs: true
+  uiohook-napi: true
   vue-demi: true
   yt-dlp-exec: true

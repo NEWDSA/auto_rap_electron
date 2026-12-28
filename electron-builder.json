@@ -9,11 +9,23 @@
     "dist-electron/**/*",
     "package.json"
   ],
+  "asarUnpack": [
+    "**/node_modules/uiohook-napi/**",
+    "**/node_modules/@nut-tree-fork/**",
+    "**/node_modules/.pnpm/uiohook-napi@*/**",
+    "**/node_modules/.pnpm/@nut-tree-fork*/**",
+    "**/*.node"
+  ],
   "extraResources": [
     {
       "from": "build/chromium",
       "to": "chromium",
       "filter": ["**/*"]
+    },
+    {
+      "from": "scripts",
+      "to": "scripts",
+      "filter": ["**/*.py"]
     }
   ],
   "win": {

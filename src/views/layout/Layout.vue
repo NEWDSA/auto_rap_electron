@@ -18,6 +18,9 @@
 
         <!-- 右侧工具栏 -->
         <div class="flex items-center space-x-3">
+          <!-- 运行配置（开机自启动 / 后台运行） -->
+          <AppConfigButton />
+
           <!-- 主题切换 -->
           <el-button type="text" class="app-icon-btn" @click="toggleTheme">
             <el-icon>
@@ -95,6 +98,7 @@
   import { ref, computed, onMounted, nextTick, watch } from 'vue'
   import { useRoute, useRouter } from 'vue-router'
   import { useThemeStore } from '@/store/theme'
+  import AppConfigButton from '@/components/AppConfigButton.vue'
 
   const route = useRoute()
   const router = useRouter()

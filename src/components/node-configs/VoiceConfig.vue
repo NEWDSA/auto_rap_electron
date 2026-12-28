@@ -27,7 +27,7 @@
           </div>
 
           <div class="text-xs text-gray-500">
-            支持变量引用，如：&#123;&#123;变量名&#125;&#125; 或 {{ 变量名 }}
+            支持变量引用，如：&#123;&#123;变量名&#125;&#125; 或 &#123;&#123; 变量名 &#125;&#125;
           </div>
           <div class="text-xs text-blue-500">
             💡 如果花括号被自动删除，请使用：&#123;&#123;变量名&#125;&#125;
@@ -38,9 +38,33 @@
       <!-- 语音类型 -->
       <el-form-item label="语音类型">
         <el-radio-group v-model="config.voiceType" @change="handleChange('voiceType')">
+          <el-radio label="kokoro">本地 Kokoro（推荐·自然）</el-radio>
           <el-radio label="system">系统语音</el-radio>
           <el-radio label="online">在线语音</el-radio>
         </el-radio-group>
+        <div v-if="config.voiceType === 'kokoro'" class="text-xs text-green-600 mt-1">
+          💡 本地推理，音质自然；首次运行需下载约 300MB 模型，之后纯离线。
+        </div>
+      </el-form-item>
+
+      <!-- Kokoro 音色选择 -->
+      <el-form-item v-if="config.voiceType === 'kokoro'" label="Kokoro 音色">
+        <el-select
+          v-model="config.voice"
+          placeholder="选择音色"
+          filterable
+          @change="handleChange('voice')"
+        >
+          <el-option
+            v-for="v in kokoroZhVoices"
+            :key="v.value"
+            :label="`${v.label}（${v.value}）`"
+            :value="v.value"
+          />
+        </el-select>
+        <div class="text-xs text-gray-500 mt-1">
+          女声 zf_ 开头 / 男声 zm_ 开头，默认 zf_001
+        </div>
       </el-form-item>
 
       <!-- 语言选择 -->
@@ -170,19 +194,21 @@
 </template>
 
 <script setup lang="ts">
-  import { ref, watch, onMounted, computed } from 'vue'
+  import { ref, onMounted, computed } from 'vue'
   import { ElMessage } from 'element-plus'
-  import { speechManager, type VoiceOptions } from '@/utils/speech'
+  import { speechManager, KOKORO_ZH_VOICES, type VoiceOptions } from '@/utils/speech'
   import type { NodeConfigProps } from '@/types/node-config'
+
+  const kokoroZhVoices = KOKORO_ZH_VOICES
 
   const props = defineProps<NodeConfigProps>()
 
   // 默认配置
   const defaultConfig = {
     voiceText: '',
-    voiceType: 'system' as const,
+    voiceType: 'kokoro' as const,
     language: 'zh-CN',
-    voice: 'default',
+    voice: 'zf_001',
     speed: 1.0,
     pitch: 1.0,
     volume: 0.8,
@@ -190,20 +216,20 @@
     playImmediately: true,
   }
 
-  // 使用 computed 来避免响应式冲突和默认值覆盖问题
-  const config = computed({
-    get: () => {
-      const nodeProps = props.node.properties || {}
-      return {
-        ...defaultConfig,
-        ...nodeProps,
+  // 初始化缺失的默认属性，直接读写真实的 node.properties，避免 getter 每次返回新对象导致输入丢失
+  const initDefaultProperties = () => {
+    const nodeProps = props.node.properties
+    if (!nodeProps) return
+    for (const [key, value] of Object.entries(defaultConfig)) {
+      if (nodeProps[key] === undefined) {
+        nodeProps[key] = value
       }
-    },
-    set: newConfig => {
-      // 直接更新节点属性，避免中间状态
-      Object.assign(props.node.properties, newConfig)
-    },
-  })
+    }
+  }
+  initDefaultProperties()
+
+  // 始终返回真实的节点属性对象，模板中的 v-model 才能写回 node.properties
+  const config = computed<Record<string, any>>(() => props.node.properties)
 
   // 语音相关状态
   const availableVoices = ref<SpeechSynthesisVoice[]>([])
@@ -275,8 +301,10 @@
     }
 
     try {
-      // 检查语音支持
-      if (!speechManager.isSupported()) {
+      const voiceType = config.value.voiceType || 'kokoro'
+
+      // Kokoro 模式不依赖浏览器 speechSynthesis 支持
+      if (voiceType !== 'kokoro' && !speechManager.isSupported()) {
         ElMessage.error('浏览器不支持语音合成功能')
         return
       }
@@ -286,7 +314,7 @@
 
       // 显示加载状态
       const loadingMessage = ElMessage({
-        message: '正在播放语音...',
+        message: voiceType === 'kokoro' ? '正在用本地 Kokoro 合成语音...' : '正在播放语音...',
         type: 'info',
         duration: 0,
         showClose: true,
@@ -302,15 +330,18 @@
         lang: config.value.language,
       }
 
-      // 如果指定了特定语音
-      if (config.value.voice !== 'default') {
+      if (voiceType === 'kokoro') {
+        // Kokoro 模式：直接传音色 id（zf_/zm_），强制走 kokoro 引擎
+        voiceOptions.engine = 'kokoro'
+        voiceOptions.voice = config.value.voice || 'zf_001'
+      } else if (config.value.voice !== 'default') {
+        // 系统语音模式：在系统语音列表里匹配
         const selectedVoice = availableVoices.value.find(voice => voice.name === config.value.voice)
         if (selectedVoice) {
           voiceOptions.voice = selectedVoice.name
         }
       }
 
-      // 使用 Web Speech API 播放
       const result = await speechManager.speak(config.value.voiceText, voiceOptions)
 
       // 关闭加载消息

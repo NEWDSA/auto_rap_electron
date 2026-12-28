@@ -18,7 +18,15 @@ export default defineConfig({
             sourcemap: true,
             minify: false,
             rollupOptions: {
-              external: ['sqlite3', 'nodemailer'],
+              external: [
+                'sqlite3',
+                'nodemailer',
+                'uiohook-napi',
+                '@nut-tree-fork/nut-js',
+                '@nut-tree-fork/libnut',
+                'win-auto-ts',
+                'koffi',
+              ],
               plugins: [
                 commonjs({
                   dynamicRequireTargets: [

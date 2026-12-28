@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeImage, globalShortcut } from 'electron'
 import path from 'path'
 import { spawn } from 'child_process'
 import { exec } from 'child_process'
@@ -9,8 +9,90 @@ import fs from 'fs'
 import { existsSync, readFileSync, writeFileSync } from 'fs'
 import DatabaseService from './database'
 import { RecorderService } from '../src/core/recorder/RecorderService'
+import { DesktopRecorderService } from './desktop-recorder'
 import { TaskScheduler } from './scheduler'
 import { TaskStatus } from './scheduler'
+import { registerDomSnapshotIpc } from './dom-snapshot'
+import { testLLMConnection } from './llm-service'
+import { applyAutoLaunch, loadAppSettings, saveAppSettings } from './app-settings'
+import { checkHotkeyConflict, normalizeHotkey } from './recorder-hotkey'
+
+// ===== Windows 控制台中文乱码修复 =====
+// 根因：Electron 主进程 console.log 输出 UTF-8 字节，而 Windows 控制台
+// 默认代码页为 GBK(CP936)，导致中文被按 GBK 解码成乱码（如 鎵ц鏂囨湰）。
+// 旧实现用子进程调用 chcp 65001 + stdio:'ignore'，无法改变父进程共享
+// 控制台代码页，故无效。这里改为：在 win32 下探测当前控制台代码页，
+// 将中文按该代码页转码后再写入 stdout/stderr，使终端无论是否为 UTF-8
+// 都能正确显示中文。代码页本身保持系统默认，不动用户终端配置。
+function installWindowsConsoleLogger(): void {
+  if (process.platform !== 'win32') return
+  // 仅在 stdout/stderr 是 TTY 时转码；被重定向到文件时保持 UTF-8
+  const stdoutIsTTY = Boolean(process.stdout && (process.stdout as any).isTTY)
+  const stderrIsTTY = Boolean(process.stderr && (process.stderr as any).isTTY)
+  if (!stdoutIsTTY && !stderrIsTTY) return
+
+  let iconv: typeof import('iconv-lite') | null = null
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    iconv = require('iconv-lite') as typeof import('iconv-lite')
+  } catch {
+    return // 依赖缺失时静默回退到原 console 行为
+  }
+
+  // 探测控制台代码页：chcp 输出形如 "Active code page: 936"
+  let consoleCodePage = 0 // 0 = 未知/非 TTY
+  try {
+    // spawnSync('chcp') 直接读子进程输出，不影响父控制台
+    const { spawnSync } = require('child_process') as typeof import('child_process')
+    const r = spawnSync('chcp', { encoding: 'utf8' })
+    const m = String(r.stdout || '').match(/(\d{3,5})/)
+    if (m) consoleCodePage = parseInt(m[1], 10)
+  } catch {
+    /* ignore */
+  }
+
+  // 仅对非 UTF-8 代码页做转码；65001 时 Node 输出已是 UTF-8，直接透传
+  if (consoleCodePage === 65001) return
+
+  // 代码号 -> iconv-lite 支持的编码名
+  const codePageToEncoding: Record<number, string> = {
+    936: 'gbk', // 简体中文 GB2312/GBK
+    950: 'big5', // 繁体中文
+    932: 'shift_jis', // 日文
+    949: 'euc-kr', // 韩文
+    1252: 'latin1', // 西欧
+  }
+  const targetEncoding = codePageToEncoding[consoleCodePage] || 'gbk'
+
+  // 替换 stdout/stderr 的 write，把 UTF-8 字符串转成目标代码页字节
+  function patchWrite(stream: NodeJS.WriteStream, original: (buf: any, cb?: any) => boolean) {
+    stream.write = function (chunk: any, ...rest: any[]): boolean {
+      if (typeof chunk === 'string') {
+        try {
+          // 先按 UTF-8 解为 Buffer，再按目标编码重新编码
+          const utf8Buf = Buffer.from(chunk, 'utf8')
+          const converted = iconv!.encode(utf8Buf.toString('utf8'), targetEncoding)
+          return original.call(this, converted, rest[0])
+        } catch {
+          return original.call(this, chunk, rest[0])
+        }
+      }
+      return original.call(this, chunk, rest[0])
+    } as any
+  }
+
+  // 缓存原始 write，避免重复 patch
+  const proto = Object.getPrototypeOf(process.stdout)
+  if (!(proto as any).__iconvPatched) {
+    const origStdoutWrite = process.stdout.write.bind(process.stdout)
+    const origStderrWrite = process.stderr.write.bind(process.stderr)
+    if (stdoutIsTTY) patchWrite(process.stdout, origStdoutWrite)
+    if (stderrIsTTY) patchWrite(process.stderr, origStderrWrite)
+    ;(proto as any).__iconvPatched = true
+  }
+}
+
+installWindowsConsoleLogger()
 
 // 是否是开发环境
 const isDev = process.env.NODE_ENV === 'development'
@@ -30,8 +112,27 @@ const dbService = DatabaseService.getInstance()
 // 录制服务实例
 let recorderService: RecorderService
 
+// 桌面录制服务实例
+let desktopRecorderService: DesktopRecorderService | null = null
+
 // 主窗口实例
 let mainWindow: BrowserWindow | null = null
+
+// 系统托盘实例（用于关闭窗口后保持后台运行）
+let tray: Tray | null = null
+
+// 是否正在执行退出流程（区分“关闭窗口隐藏到托盘”和“真正退出程序”）
+let isQuitting = false
+
+// 单实例锁：后台运行或开机自启动时避免重复启动多个实例
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    showMainWindow()
+  })
+}
 
 // 初始化数据库服务和自动化控制器
 const taskScheduler = TaskScheduler.getInstance(automationController)
@@ -78,15 +179,99 @@ function launchChrome() {
   ).unref()
 }
 
+// 获取托盘图标路径（兼容开发环境与打包后的目录结构）
+function resolveTrayIconPath(): string | null {
+  const candidates = [
+    path.join(process.cwd(), 'public/logo.png'),
+    path.join(__dirname, '../dist/logo.png'),
+    path.join(__dirname, '../public/logo.png'),
+    path.join(app.getAppPath(), 'dist/logo.png'),
+    path.join(app.getAppPath(), 'public/logo.png'),
+  ]
+  return candidates.find(candidate => existsSync(candidate)) || null
+}
+
+// 显示主窗口（从托盘恢复）
+function showMainWindow(): void {
+  if (!app.isReady()) return
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    return
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  if (!mainWindow.isVisible()) mainWindow.show()
+  mainWindow.focus()
+}
+
+// 创建系统托盘
+function setupTray(): void {
+  if (tray || !loadAppSettings().keepRunningInBackground) return
+
+  try {
+    const iconPath = resolveTrayIconPath()
+    if (!iconPath) {
+      console.warn('未找到托盘图标，跳过系统托盘创建')
+      return
+    }
+
+    const icon = nativeImage.createFromPath(iconPath)
+    if (icon.isEmpty()) {
+      console.warn('托盘图标无效，跳过系统托盘创建:', iconPath)
+      return
+    }
+
+    tray = new Tray(process.platform === 'win32' ? icon.resize({ width: 16, height: 16 }) : icon)
+    tray.setToolTip('AutoRAP - 自动化RPA工具')
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        {
+          label: '显示主界面',
+          click: () => showMainWindow(),
+        },
+        { type: 'separator' },
+        {
+          label: '退出程序',
+          click: () => {
+            isQuitting = true
+            app.quit()
+          },
+        },
+      ])
+    )
+    tray.on('click', () => showMainWindow())
+    tray.on('double-click', () => showMainWindow())
+  } catch (error) {
+    console.error('创建系统托盘失败:', error)
+    tray = null
+  }
+}
+
+// 销毁系统托盘
+function destroyTray(): void {
+  if (!tray) return
+  try {
+    tray.destroy()
+  } catch (error) {
+    console.warn('销毁系统托盘失败:', error)
+  } finally {
+    tray = null
+  }
+}
+
 // 创建主窗口
 async function createWindow() {
   try {
+    const appSettings = loadAppSettings()
+    // 开机自启动进入后台运行时，启动阶段不显示主窗口
+    const startHidden = appSettings.keepRunningInBackground && process.argv.includes('--hidden')
+
     // 创建浏览器窗口
     mainWindow = new BrowserWindow({
       width: 1280,
       height: 800,
       minWidth: 1024,
       minHeight: 768,
+      show: !startHidden,
       icon: isDev
         ? path.join(process.cwd(), 'public/logo.png')
         : path.join(__dirname, '../public/logo.png'),
@@ -101,32 +286,81 @@ async function createWindow() {
     // 隐藏菜单栏
     mainWindow.setMenuBarVisibility(false)
 
+    // 关闭窗口时根据配置保持后台运行（隐藏到系统托盘，而不是退出程序）
+    mainWindow.on('close', event => {
+      if (isQuitting) return
+      if (loadAppSettings().keepRunningInBackground && tray) {
+        event.preventDefault()
+        mainWindow?.hide()
+      }
+    })
+
+    mainWindow.on('closed', () => {
+      mainWindow = null
+    })
+
+    // Windows 系统关机/注销时不拦截窗口关闭
+    mainWindow.on('session-end', () => {
+      isQuitting = true
+    })
+
+    // 初始化网页录制服务与桌面录制服务
+    recorderService = new RecorderService(mainWindow)
+    const recorderSettings = loadAppSettings()
+    desktopRecorderService = new DesktopRecorderService(
+      mainWindow,
+      recorderSettings.recorderStopHotkey,
+      recorderSettings.recorderPauseHotkey,
+      {}
+    )
+
     // 根据环境加载不同URL
     if (process.env.NODE_ENV === 'development') {
       const devServerUrl = process.env.VITE_DEV_SERVER_URL || 'http://127.0.0.1:3000'
       await mainWindow.loadURL(devServerUrl)
-      mainWindow.webContents.openDevTools()
+      if (!startHidden) {
+        mainWindow.webContents.openDevTools()
+      }
     } else {
       await mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
     }
 
+    // 任务开始/结束时自动停止录制，避免残留录制浮窗与全局键鼠监听
+    const stopActiveRecording = async () => {
+      try {
+        if (desktopRecorderService?.isActive()) {
+          await desktopRecorderService.stopRecording()
+          return
+        }
+        if (recorderService) {
+          await recorderService.stopRecording()
+        }
+      } catch (error) {
+        console.error('任务收尾自动停止录制失败:', error)
+      }
+    }
+
     // 监听任务调度器的事件并转发到渲染进程
     taskScheduler.on('taskStarted', task => {
+      void stopActiveRecording()
       if (!mainWindow) return
       mainWindow.webContents.send('scheduler:task-started', task)
     })
 
     taskScheduler.on('taskCompleted', result => {
+      void stopActiveRecording()
       if (!mainWindow) return
       mainWindow.webContents.send('scheduler:task-completed', result)
     })
 
     taskScheduler.on('taskFailed', result => {
+      void stopActiveRecording()
       if (!mainWindow) return
       mainWindow.webContents.send('scheduler:task-failed', result)
     })
 
     taskScheduler.on('taskStopped', task => {
+      void stopActiveRecording()
       if (!mainWindow) return
       mainWindow.webContents.send('scheduler:task-stopped', task)
     })
@@ -204,9 +438,77 @@ ipcMain.handle('recorder:start', async (_, url) => {
   }
 })
 
+ipcMain.handle('recorder:start-desktop', async (_, options = {}) => {
+  console.log('收到桌面录制开始请求:', options)
+  try {
+    if (!desktopRecorderService) {
+      throw new Error('桌面录制服务未初始化')
+    }
+    if (options && typeof options.countdown === 'number') {
+      desktopRecorderService.setCountdown(options.countdown)
+    }
+    return await desktopRecorderService.startRecording(options)
+  } catch (error) {
+    console.error('桌面录制开始失败:', error)
+    return { success: false, error: error instanceof Error ? error.message : String(error) }
+  }
+})
+
+// 同步录制界面的倒计时设置，供快捷键启动时复用
+ipcMain.handle('recorder:countdown-set', (_, seconds) => {
+  desktopRecorderService?.setCountdown(Number(seconds) || 0)
+  return { success: true }
+})
+
+/**
+ * 冲突检测时临时排除应用自身常驻的录制切换热键，检测后立即恢复注册
+ */
+const checkHotkeyConflictExemptOwn = (raw: unknown, excludePauseHotkey = true) => {
+  desktopRecorderService?.unregisterOwnHotkeys()
+  try {
+    const result = checkHotkeyConflict(raw, globalShortcut)
+    if (result.valid && excludePauseHotkey && result.hotkey === desktopRecorderService?.getPauseHotkey()) {
+      return {
+        ...result,
+        available: false,
+        reason: `${result.hotkey} 已被暂停录制热键占用，请更换其他组合`,
+      }
+    }
+    return result
+  } finally {
+    desktopRecorderService?.registerOwnHotkeys()
+  }
+}
+
+// 检测候选暂停热键时同时排除开始/停止热键
+const checkPauseHotkeyConflictExemptOwn = (raw: unknown) => {
+  desktopRecorderService?.unregisterOwnHotkeys()
+  try {
+    const result = checkHotkeyConflict(raw, globalShortcut)
+    if (result.valid && result.hotkey === desktopRecorderService?.getStopHotkey()) {
+      return {
+        ...result,
+        available: false,
+        reason: `${result.hotkey} 已被开始/停止录制热键占用，请更换其他组合`,
+      }
+    }
+    return result
+  } finally {
+    desktopRecorderService?.registerOwnHotkeys()
+  }
+}
+
 ipcMain.handle('recorder:stop', async () => {
   console.log('收到录制停止请求')
   try {
+    if (desktopRecorderService?.isActive()) {
+      const result = await desktopRecorderService.stopRecording()
+      console.log('桌面录制停止结果:', result)
+      return result
+    }
+    if (!recorderService) {
+      throw new Error('录制服务未初始化')
+    }
     const result = await recorderService.stopRecording()
     console.log('录制停止结果:', result)
     return result
@@ -216,13 +518,111 @@ ipcMain.handle('recorder:stop', async () => {
   }
 })
 
-ipcMain.handle('flow:start', async (_, nodes) => {
+// 暂停 / 继续桌面录制（悬浮条按钮调用）
+ipcMain.handle('recorder:pause', () => {
+  return desktopRecorderService?.pauseRecording() || {
+    success: false,
+    error: '桌面录制服务未初始化'
+  }
+})
+
+ipcMain.handle('recorder:resume', () => {
+  return desktopRecorderService?.resumeRecording() || {
+    success: false,
+    error: '桌面录制服务未初始化'
+  }
+})
+
+ipcMain.handle('recorder:toggle-pause', () => {
+  return desktopRecorderService?.togglePause() || {
+    success: false,
+    error: '桌面录制服务未初始化'
+  }
+})
+
+// 悬浮窗加载后立即同步当前状态
+ipcMain.handle('recorder:overlay-status', () => {
+  return { success: true, data: desktopRecorderService?.getStatus() || { phase: 'idle' } }
+})
+
+// 获取桌面录制开始/停止与暂停热键
+ipcMain.handle('recorder:hotkey-get', () => {
   try {
+    const settings = loadAppSettings()
+    return {
+      success: true,
+      data: {
+        hotkey: desktopRecorderService?.getStopHotkey() || settings.recorderStopHotkey,
+        pauseHotkey: desktopRecorderService?.getPauseHotkey() || settings.recorderPauseHotkey
+      }
+    }
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) }
+  }
+})
+
+// 检测/设置暂停录制热键
+ipcMain.handle('recorder:pause-hotkey-check', (_, hotkey) => {
+  try {
+    return { success: true, data: checkPauseHotkeyConflictExemptOwn(hotkey) }
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) }
+  }
+})
+
+ipcMain.handle('recorder:pause-hotkey-set', (_, hotkey) => {
+  try {
+    const check = checkPauseHotkeyConflictExemptOwn(hotkey)
+    if (!check.valid || !check.available) {
+      return { success: false, error: check.reason, data: check }
+    }
+    const label = normalizeHotkey(hotkey)
+    const settings = saveAppSettings({ recorderPauseHotkey: label })
+    desktopRecorderService?.setPauseHotkey(label)
+    return { success: true, data: { hotkey: label, settings } }
+  } catch (error) {
+    console.error('设置暂停录制热键失败:', error)
+    return { success: false, error: error instanceof Error ? error.message : String(error) }
+  }
+})
+
+// 检测候选停止热键是否合法且未被占用
+ipcMain.handle('recorder:hotkey-check', (_, hotkey) => {
+  try {
+    return { success: true, data: checkHotkeyConflictExemptOwn(hotkey) }
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) }
+  }
+})
+
+// 保存并启用自定义停止热键
+ipcMain.handle('recorder:hotkey-set', (_, hotkey) => {
+  try {
+    const check = checkHotkeyConflictExemptOwn(hotkey)
+    if (!check.valid || !check.available) {
+      return { success: false, error: check.reason, data: check }
+    }
+    const label = normalizeHotkey(hotkey)
+    const settings = saveAppSettings({ recorderStopHotkey: label })
+    desktopRecorderService?.setStopHotkey(label)
+    return { success: true, data: { hotkey: label, settings } }
+  } catch (error) {
+    console.error('设置录制停止热键失败:', error)
+    return { success: false, error: error instanceof Error ? error.message : String(error) }
+  }
+})
+
+ipcMain.handle('flow:start', async (_, payload) => {
+  try {
+    // 兼容旧的 nodes 数组参数与新版的 { nodes, edges } 参数
+    const nodes = Array.isArray(payload) ? payload : payload?.nodes || []
+    const edges = Array.isArray(payload) ? [] : payload?.edges || []
     // 创建临时任务并启动
     const tempTask = taskScheduler.addTask({
       name: '临时任务',
       status: TaskStatus.PENDING,
       nodes: nodes,
+      edges: edges,
     })
     await taskScheduler.startTask(tempTask.id)
     return { success: true }
@@ -290,9 +690,28 @@ ipcMain.handle('extract:preview', async (_, properties) => {
   }
 })
 
+// 人工打开编辑浏览器前，安全停止仍在运行的任务并清空等待队列，避免抢占被控窗口
+const stopRunningTaskForManualEdit = async (): Promise<string | null> => {
+  const runningTask = taskScheduler.getAllTasks().find(task => task.status === TaskStatus.RUNNING)
+  let stoppedTaskName: string | null = null
+  if (runningTask) {
+    console.log(`[ManualEdit] 停止运行中的任务 "${runningTask.name}" (ID: ${runningTask.id})，以便打开编辑浏览器`)
+    taskScheduler.clearTaskQueue()
+    await taskScheduler.stopTask(runningTask.id)
+    stoppedTaskName = runningTask.name
+  }
+  // 兜底：调度器状态与控制器不一致时，直接停止控制器
+  if (automationController.isRunningTask()) {
+    await automationController.stop()
+  }
+  return stoppedTaskName
+}
+
 // 开始元素选择
 ipcMain.handle('element:startPicker', async () => {
   try {
+    const stoppedTaskName = await stopRunningTaskForManualEdit()
+
     // 检查是否有活动的浏览器实例
     const browser = automationController.getCurrentBrowser()
     const page = automationController.getCurrentPage()
@@ -312,7 +731,8 @@ ipcMain.handle('element:startPicker', async () => {
     }
 
     // 调用 startElementPicker 方法
-    return await automationController.startElementPicker()
+    const pickerResult = await automationController.startElementPicker()
+    return { ...pickerResult, stoppedTaskName: stoppedTaskName || undefined }
   } catch (error: any) {
     console.error('元素选择失败:', error)
     throw error
@@ -416,9 +836,12 @@ ipcMain.handle('dialog:showOpenDirectoryDialog', async () => {
 // 添加文件写入处理程序
 ipcMain.handle('fs:writeFile', async (_, filePath, content, options = {}) => {
   try {
+    // Node fs.writeFile 第三参只能是 encoding(string) 或 callback(function)，
+    // 不能传 options 对象，否则会报 "cb must be function"。
+    // 对二进制(Buffer/ArrayBuffer)我们不指定编码，直接写。
     // 如果内容是Buffer，直接写入
     if (Buffer.isBuffer(content)) {
-      await fs.writeFile(filePath, content, options)
+      await fs.promises.writeFile(filePath, content)
     }
     // 如果内容是ArrayBuffer，转为Buffer再写入
     else if (
@@ -429,16 +852,16 @@ ipcMain.handle('fs:writeFile', async (_, filePath, content, options = {}) => {
         content.constructor.name === 'ArrayBuffer')
     ) {
       const buffer = Buffer.from(content)
-      await fs.writeFile(filePath, buffer, options)
+      await fs.promises.writeFile(filePath, buffer)
     }
     // 如果内容是字符串，直接写入
     else if (typeof content === 'string') {
       const encoding = options.encoding || 'utf-8'
-      await fs.writeFile(filePath, content, encoding)
+      await fs.promises.writeFile(filePath, content, encoding)
     }
     // 如果是其他类型，转为JSON字符串
     else {
-      fs.writeFileSync(filePath, JSON.stringify(content), 'utf-8')
+      await fs.promises.writeFile(filePath, JSON.stringify(content), 'utf-8')
     }
 
     return { success: true }
@@ -451,6 +874,9 @@ ipcMain.handle('fs:writeFile', async (_, filePath, content, options = {}) => {
 // 添加打开浏览器处理程序
 ipcMain.handle('open-browser', async (_, options) => {
   try {
+    // 若任务尚未执行完成，先安全停止并释放被控窗口，再打开编辑用的内置浏览器
+    const stoppedTaskName = await stopRunningTaskForManualEdit()
+
     // 使用 initBrowser 而不是 start
     await automationController.initBrowser({
       url: options.url,
@@ -459,7 +885,7 @@ ipcMain.handle('open-browser', async (_, options) => {
       userAgent: options.userAgent,
     })
 
-    return { success: true }
+    return { success: true, stoppedTaskName: stoppedTaskName || undefined }
   } catch (error) {
     console.error('打开浏览器失败:', error)
     return {
@@ -597,6 +1023,17 @@ ipcMain.handle('save-ai-config', async (event, config) => {
   }
 })
 
+// 测试大模型节点内独立配置的接口连通性
+ipcMain.handle('llm:test', async (_event, config) => {
+  try {
+    const content = await testLLMConnection(config || {})
+    return { success: true, content }
+  } catch (error: any) {
+    console.error('大模型节点测试失败:', error)
+    return { success: false, error: error?.message || String(error) }
+  }
+})
+
 // 注册自定义模型相关的处理程序
 ipcMain.handle('get-custom-models', async () => {
   try {
@@ -673,6 +1110,62 @@ ipcMain.handle('test-custom-model', async (event, model) => {
   } catch (error: any) {
     console.error('测试自定义模型失败:', error)
     return { success: false, error: error.message || '连接失败' }
+  }
+})
+
+// 获取应用运行配置（开机自启动 / 后台运行）
+ipcMain.handle('app-settings:get', () => {
+  try {
+    return { success: true, data: loadAppSettings() }
+  } catch (error: any) {
+    console.error('获取应用运行配置失败:', error)
+    return { success: false, error: error?.message || String(error) }
+  }
+})
+
+// 更新应用运行配置并立即生效
+ipcMain.handle('app-settings:update', (_, rawPartial) => {
+  try {
+    let partial = rawPartial || {}
+    if (Object.prototype.hasOwnProperty.call(partial, 'recorderStopHotkey')) {
+      const check = checkHotkeyConflictExemptOwn(partial.recorderStopHotkey)
+      if (!check.valid || !check.available) {
+        return { success: false, error: check.reason, data: check }
+      }
+      partial = { ...partial, recorderStopHotkey: check.hotkey }
+    }
+    if (Object.prototype.hasOwnProperty.call(partial, 'recorderPauseHotkey')) {
+      const check = checkPauseHotkeyConflictExemptOwn(partial.recorderPauseHotkey)
+      if (!check.valid || !check.available) {
+        return { success: false, error: check.reason, data: check }
+      }
+      partial = { ...partial, recorderPauseHotkey: check.hotkey }
+    }
+    const settings = saveAppSettings(partial)
+
+    // 同步桌面录制热键
+    desktopRecorderService?.setStopHotkey(settings.recorderStopHotkey)
+    desktopRecorderService?.setPauseHotkey(settings.recorderPauseHotkey)
+    // 同步「录制时自动最小化所有窗口」开关
+    desktopRecorderService?.setMinimizeAllWindowsOnRecord(settings.minimizeAllWindowsOnRecord)
+
+    // 同步系统开机自启动配置
+    const autoLaunchApplied = applyAutoLaunch(settings)
+    if (!autoLaunchApplied && settings.autoLaunch) {
+      console.warn('当前系统环境不支持或设置开机自启动失败')
+    }
+
+    // 根据后台运行开关启用/移除系统托盘
+    if (settings.keepRunningInBackground) {
+      setupTray()
+    } else {
+      destroyTray()
+    }
+
+    return { success: true, data: settings }
+  } catch (error: any) {
+    console.error('保存应用运行配置失败:', error)
+    return { success: false, error: error?.message || String(error) }
   }
 })
 
@@ -1442,41 +1935,38 @@ ipcMain.handle('email:send', async (_, options) => {
   }
 })
 
-// 设置 UTF-8 编码
-process.env.LANG = 'zh_CN.UTF-8'
-process.env.LC_ALL = 'zh_CN.UTF-8'
-
-// Windows 特定编码设置
-if (process.platform === 'win32') {
-  // 设置系统代码页为 UTF-8
-  try {
-    require('child_process').execSync('chcp 65001', { stdio: 'ignore' })
-  } catch (error) {
-    // 忽略错误，继续执行
-  }
-
-  // 设置控制台编码
-  try {
-    const { execSync } = require('child_process')
-    execSync(
-      'powershell -Command "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8"',
-      { stdio: 'ignore' }
-    )
-  } catch (error) {
-    // 忽略错误，继续执行
-  }
-}
+// 注：旧实现在此用子进程调用 chcp 65001 / PowerShell 设置 OutputEncoding，
+// 因 stdio:'ignore' 无法改变父进程共享控制台代码页，对中文乱码无效，已移除。
+// 真正生效的转码逻辑见文件顶部 installWindowsConsoleLogger()。
 
 // 应用程序准备就绪时创建窗口
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return
+
+  // 注册 DOM 摘要 IPC（供 AI 生成节点前抓取真实页面结构）
+  registerDomSnapshotIpc()
+
+  // 读取运行配置（默认开启开机自启动与后台运行），并同步到系统
+  const settings = loadAppSettings()
+  applyAutoLaunch(settings)
+
   // 移除自动启动Chrome
   // launchChrome()
   createWindow()
 
-  // macOS 应用程序激活时重新创建窗口
+  // 常驻注册桌面录制热键（开始/停止切换 + 暂停/继续）
+  desktopRecorderService?.registerOwnHotkeys()
+
+  if (settings.keepRunningInBackground) {
+    setupTray()
+  }
+
+  // macOS 应用程序激活时重新创建或显示窗口
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow()
+    } else {
+      showMainWindow()
     }
   })
 })
@@ -1485,6 +1975,16 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
     app.quit()
+  }
+})
+
+app.on('before-quit', () => {
+  isQuitting = true
+  destroyTray()
+  try {
+    desktopRecorderService?.dispose()
+  } catch (error) {
+    console.warn('清理桌面录制服务失败:', error)
   }
 })
 

@@ -2,7 +2,19 @@ import { IpcRendererEvent } from 'electron'
 
 export interface IElectronAPI {
   invoke(channel: string, ...args: any[]): Promise<any>
-  on(channel: string, callback: (event: IpcRendererEvent, message: any) => void): void
+  send(channel: string, data?: any): void
+  on(channel: string, callback: (event: IpcRendererEvent, ...args: any[]) => void): () => void
+  once(channel: string, callback: (event: IpcRendererEvent, ...args: any[]) => void): void
+  removeListener(channel: string, callback: (event: IpcRendererEvent, ...args: any[]) => void): void
+
+  // 系统信息
+  platform: string
+  version: string
+
+  // 窗口控制
+  minimize: () => void
+  maximize: () => void
+  close: () => void
 
   // 数据库操作
   saveConfiguration: (

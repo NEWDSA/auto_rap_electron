@@ -29,6 +29,18 @@ export interface LicenseInfo {
   companyName?: string
 }
 
+// 许可证状态展示信息
+export interface LicenseStatusInfo {
+  type: string
+  status: string
+  expiresAt?: Date
+  monthlyExecutions: number
+  monthlyLimit: number
+  nodeLimit: number
+  remainingDays?: number
+  hasStartedTrial?: boolean
+}
+
 // 功能限制配置
 const FEATURE_LIMITS = {
   [LicenseType.TRIAL]: {
@@ -130,6 +142,12 @@ class LicenseService {
     }
   }
 
+  // 清除许可证并恢复为免费版状态
+  private setDefaultFreeLicense(): void {
+    this.currentLicense = null
+    localStorage.removeItem('license_info')
+  }
+
   // 加载执行统计
   private loadExecutionStats(): void {
     try {
@@ -162,12 +180,6 @@ class LicenseService {
       lastResetDate: this.lastResetDate.toISOString(),
     }
     localStorage.setItem('execution_stats', JSON.stringify(stats))
-  }
-
-  // 清除许可证信息
-  private clearLicense(): void {
-    this.currentLicense = null
-    localStorage.removeItem('license_info')
   }
 
   // 获取当前许可证信息
@@ -393,16 +405,7 @@ class LicenseService {
   }
 
   // 获取许可证状态信息
-  getLicenseStatus(): {
-    type: string
-    status: string
-    expiresAt?: Date
-    monthlyExecutions: number
-    monthlyLimit: number
-    nodeLimit: number
-    remainingDays?: number
-    hasStartedTrial?: boolean
-  } {
+  getLicenseStatus(): LicenseStatusInfo {
     if (!this.currentLicense) {
       // 检查是否已开始试用
       const trialStartDate = localStorage.getItem('trial_start_date')
@@ -418,7 +421,7 @@ class LicenseService {
     }
 
     const limits = FEATURE_LIMITS[this.currentLicense.type]
-    const result: any = {
+    const result: LicenseStatusInfo = {
       type: this.getLicenseTypeName(this.currentLicense.type),
       status: this.getLicenseStatusName(this.currentLicense.status),
       monthlyExecutions: this.executionCount,

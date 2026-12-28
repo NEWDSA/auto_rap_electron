@@ -1,5 +1,5 @@
-import type { FlowNode } from '../src/types/node-config'
-import { AutomationController } from './automation-controller'
+import type { FlowEdge, FlowNode } from '../src/types/node-config'
+import { AutomationController, TaskStoppedError } from './automation-controller'
 import { EventEmitter } from 'events'
 import { app } from 'electron'
 import path from 'path'
@@ -31,6 +31,7 @@ export interface TaskItem {
   name: string // 任务名称
   status: TaskStatus // 任务状态
   nodes: FlowNode[] // 流程节点
+  edges?: FlowEdge[] // 流程连线（用于按连线顺序执行）
   createTime: number // 创建时间
   lastRunTime?: number // 上次运行时间
   executionCount: number // 执行次数
@@ -229,9 +230,15 @@ export class TaskScheduler extends EventEmitter {
     try {
       await this.automationController.stop()
 
-      // 更新任务状态
+      // 等待 executeTask 完成状态收尾，避免与执行中的 COMPLETED/FAILED 更新产生竞态
+      const deadline = Date.now() + 5000
+      while (this.runningTaskId !== null && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+
+      // 更新任务状态（executeTask 可能已因人工中断置为 STOPPED，避免重复通知）
       const task = this.tasks.get(taskId)
-      if (task) {
+      if (task && task.status !== TaskStatus.STOPPED) {
         task.status = TaskStatus.STOPPED
         this.tasks.set(taskId, task)
         this.emit('taskStopped', task)
@@ -402,7 +409,7 @@ export class TaskScheduler extends EventEmitter {
 
     try {
       // 执行任务
-      await this.automationController.start(task.nodes, taskId)
+      await this.automationController.start(task.nodes, taskId, task.edges)
 
       // 任务成功完成
       task.status = TaskStatus.COMPLETED
@@ -427,18 +434,29 @@ export class TaskScheduler extends EventEmitter {
 
       return true
     } catch (error: any) {
-      // 任务执行失败
-      task.status = TaskStatus.FAILED
+      // 人工中断（停止任务 / 打开编辑浏览器抢占）不应标记为失败或已完成
+      const stoppedByUser = error instanceof TaskStoppedError || error?.name === 'TaskStoppedError'
+      task.status = stoppedByUser ? TaskStatus.STOPPED : TaskStatus.FAILED
       this.tasks.set(taskId, task)
 
-      // 记录任务失败日志
-      this.logTaskEvent(task, `任务 "${task.name}" (ID: ${taskId}) 执行失败: ${error.message}`)
+      // 记录日志
+      this.logTaskEvent(
+        task,
+        stoppedByUser
+          ? `任务 "${task.name}" (ID: ${taskId}) 已被人工停止`
+          : `任务 "${task.name}" (ID: ${taskId}) 执行失败: ${error.message}`
+      )
 
       // 更新数据库中的执行次数（即使失败也计入执行次数）
       this.emit('taskExecutionCountUpdated', {
         taskId,
         executionCount: task.executionCount,
       })
+
+      if (stoppedByUser) {
+        this.emit('taskStopped', task)
+        return false
+      }
 
       // 通知任务失败
       this.emit('taskFailed', {

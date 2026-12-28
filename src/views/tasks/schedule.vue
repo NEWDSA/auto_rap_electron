@@ -131,9 +131,9 @@
 </template>
 
 <script setup lang="ts">
-  import { ref, reactive, computed, onMounted, watch } from 'vue'
+  import { ref, reactive, onMounted, watch } from 'vue'
   import { ElMessage } from 'element-plus'
-  import type { TaskItem, ScheduleType } from '../../../electron/scheduler'
+  import type { TaskItem } from '../../../electron/scheduler'
 
   // 定义组件 props
   const props = defineProps({

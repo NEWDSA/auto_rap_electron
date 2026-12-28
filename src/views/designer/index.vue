@@ -157,6 +157,40 @@
       <div class="flex flex-col flex-1 designer-canvas">
         <div class="relative flex-1" ref="container">
           <div ref="flowContainer" class="w-full h-full canvas-container"></div>
+          <!-- 节点右键菜单 -->
+          <div
+            v-if="nodeContextMenu.visible && nodeContextMenu.node"
+            class="node-context-menu"
+            :style="{ left: nodeContextMenu.x + 'px', top: nodeContextMenu.y + 'px' }"
+            @click.stop
+            @contextmenu.stop.prevent
+          >
+            <div class="node-context-menu__title">
+              {{ nodeContextMenu.node.properties.name || nodeContextMenu.node.text }}
+            </div>
+            <button
+              type="button"
+              class="node-context-menu__item"
+              :disabled="isFixedNode(nodeContextMenu.node)"
+              @click="handleContextMenuToggleEnabled"
+            >
+              <el-icon>
+                <VideoPlay v-if="nodeContextMenu.node.properties.enabled === false" />
+                <SwitchButton v-else />
+              </el-icon>
+              <span>{{ nodeContextMenu.node.properties.enabled === false ? '启用节点' : '禁用节点' }}</span>
+            </button>
+            <div class="node-context-menu__divider"></div>
+            <button
+              type="button"
+              class="node-context-menu__item node-context-menu__item--danger"
+              :disabled="isFixedNode(nodeContextMenu.node)"
+              @click="handleContextMenuDelete"
+            >
+              <el-icon><Delete /></el-icon>
+              <span>删除节点</span>
+            </button>
+          </div>
           <!-- 拖拽时的高亮圆点覆盖层 -->
           <div 
             v-if="isDragging"
@@ -187,6 +221,7 @@
             <div class="panel-sub" v-if="selectedNode">
               <span class="panel-sub__name">{{ selectedNode.properties.name || selectedNode.text }}</span>
               <span class="panel-sub__type">{{ selectedNode.type }}</span>
+              <span class="panel-sub__disabled" v-if="selectedNode.properties.enabled === false">已禁用</span>
             </div>
             <div class="panel-sub" v-else>
               <span class="panel-sub__muted">选择一个节点以编辑属性</span>
@@ -208,6 +243,18 @@
               <el-input
                 v-model="selectedNode.properties.name"
                 @change="handleNodePropertyChange('name')"
+              />
+            </el-form-item>
+
+            <el-form-item
+              v-if="!isFixedNode(selectedNode)"
+              label="节点状态"
+            >
+              <el-switch
+                :model-value="selectedNode.properties.enabled !== false"
+                active-text="启用"
+                inactive-text="禁用"
+                @change="handleNodeEnabledChange"
               />
             </el-form-item>
 
@@ -242,7 +289,7 @@
   <!-- 智能录制组件 -->
   <IntelligentRecorder 
     v-model:visible="showRecorder" 
-    @generate-flow="handleGenerateFlow"
+    @generate-flow="handleRecorderFlow"
   />
   
   <!-- AI 助手组件 -->
@@ -256,11 +303,8 @@
 import { ref, onMounted, onUnmounted, computed, markRaw, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import LogicFlow, { 
-  NodeModel,
   RectNode,
   RectNodeModel,
-  CircleNode,
-  CircleNodeModel,
   PolylineEdge,
   PolylineEdgeModel
 } from '@logicflow/core'
@@ -269,14 +313,11 @@ import '@logicflow/core/dist/style/index.css'
 import '@logicflow/extension/lib/style/index.css'
 import { 
   Document, 
-  ArrowLeft, 
-  ArrowRight, 
   VideoPlay, 
   VideoPause,
   Remove,
   CirclePlus,
   FullScreen,
-  CircleClose,
   Close,
   Tools,
   Operation,
@@ -284,14 +325,12 @@ import {
   RefreshRight,
   VideoCamera,
   Cpu,
-  Key,
-  Message
+  Delete,
+  SwitchButton
 } from '@element-plus/icons-vue'
 import type { NodeConfigComponent, FlowNode, NodeConfig } from '@/types/node-config'
-import type { BaseNodeData, BaseEdgeData } from '@/types/node-config'
 import { FlowExecutor } from '@/utils/flow-executor'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { systemControl } from '@/services/system-control'
 
 // 导入节点配置组件
 import BrowserConfig from '@/components/node-configs/BrowserConfig.vue'
@@ -302,6 +341,7 @@ import LoopConfig from '@/components/node-configs/LoopConfig.vue'
 import ExtractConfig from '@/components/node-configs/ExtractConfig.vue'
 import KeyboardConfig from '@/components/node-configs/KeyboardConfig.vue'
 import MouseConfig from '@/components/node-configs/MouseConfig.vue'
+import DesktopConfig from '@/components/node-configs/DesktopConfig.vue'
 import WaitConfig from '@/components/node-configs/WaitConfig.vue'
 import ScreenshotConfig from '@/components/node-configs/ScreenshotConfig.vue'
 import ScrollConfig from '@/components/node-configs/ScrollConfig.vue'
@@ -313,14 +353,33 @@ import VoiceConfig from '@/components/node-configs/VoiceConfig.vue'
 import EmailConfig from '@/components/node-configs/EmailConfig.vue'
 import VideoDownloadConfig from '@/components/node-configs/VideoDownloadConfig.vue'
 import VideoConvertConfig from '@/components/node-configs/VideoConvertConfig.vue'
-
-// 类型定义
-import type { LogicFlowApi, LogicFlowEvents } from '@/types/node-config'
+import LLMConfig from '@/components/node-configs/LLMConfig.vue'
 
 // 导入智能录制组件
 import IntelligentRecorder from '@/components/recorder/IntelligentRecorder.vue'
 // 导入 AI 助手组件
 import AIAssistant from '@/components/ai-assistant/AIAssistant.vue'
+
+// LogicFlow 图数据中的节点与连线结构（getGraphData 返回值）
+interface GraphNode {
+  id: string
+  type: string
+  x: number
+  y: number
+  width?: number
+  height?: number
+  properties: Record<string, any>
+  [key: string]: any
+}
+
+interface GraphEdge {
+  id: string
+  type?: string
+  sourceNodeId: string
+  targetNodeId: string
+  properties?: Record<string, any>
+  [key: string]: any
+}
 
 // 响应式状态
 const flowName = ref('')
@@ -328,8 +387,15 @@ const activeCategories = ref(['basic', 'control'])
 const selectedNode = ref<FlowNode | null>(null)
 const canUndo = ref(false)
 const canRedo = ref(false)
+const container = ref<HTMLElement | null>(null)
 const flowContainer = ref<HTMLElement | null>(null)
 const minimapContainer = ref<HTMLElement | null>(null)
+const nodeContextMenu = ref<{
+  visible: boolean
+  x: number
+  y: number
+  node: FlowNode | null
+}>({ visible: false, x: 0, y: 0, node: null })
 const lf = ref<InstanceType<typeof LogicFlow> | null>(null)
 const toolsPanelCollapsed = ref(false)
 const propertiesPanelCollapsed = ref(false)
@@ -357,6 +423,7 @@ const basicNodes: NodeConfig[] = [
   { type: 'captcha', name: '验证码识别', icon: 'Key' },
   { type: 'keyboard', name: '键盘', icon: 'EditPen' },
   { type: 'mouse', name: '鼠标', icon: 'Position' },
+  { type: 'desktop', name: '桌面操作', icon: 'Monitor' },
   { type: 'wait', name: '等待', icon: 'Timer' },
   { type: 'screenshot', name: '截图', icon: 'PictureRounded' },
   { type: 'scroll', name: '滚动', icon: 'DArrowDown' },
@@ -367,6 +434,7 @@ const basicNodes: NodeConfig[] = [
   { type: 'email', name: '发送邮件', icon: 'Message' },
   { type: 'video-download', name: '视频下载', icon: 'Download' },
   { type: 'video-convert', name: '视频转换', icon: 'RefreshRight' },
+  { type: 'llm', name: '大模型处理', icon: 'MagicStick' },
   { type: 'end', name: '结束', icon: 'VideoPause' }
 ]
 
@@ -403,6 +471,7 @@ const nodeConfigComponent = computed(() => {
     captcha: CaptchaConfig,
     keyboard: KeyboardConfig,
     mouse: MouseConfig,
+    desktop: DesktopConfig,
     wait: WaitConfig,
     screenshot: ScreenshotConfig,
     scroll: ScrollConfig,
@@ -412,22 +481,85 @@ const nodeConfigComponent = computed(() => {
     voice: VoiceConfig,
     email: EmailConfig,
     'video-download': VideoDownloadConfig,
-    'video-convert': VideoConvertConfig
+    'video-convert': VideoConvertConfig,
+    llm: LLMConfig
   } as const
 
   const component = componentMap[selectedNode.value.type as keyof typeof componentMap]
   return component ? markRaw(component) as NodeConfigComponent : null
 })
 
+// 节点固定不可禁用/删除
+const isFixedNode = (node: FlowNode | null | undefined) => node?.type === 'start' || node?.type === 'end'
+
+// 关闭右键菜单
+const closeNodeContextMenu = () => {
+  if (nodeContextMenu.value.visible) {
+    nodeContextMenu.value = { visible: false, x: 0, y: 0, node: null }
+  }
+}
+
+// 设置节点启用状态（右键菜单与配置面板共用）
+const setNodeEnabled = (node: FlowNode, enabled: boolean) => {
+  if (!lf.value || isFixedNode(node)) return
+  const nextProperties = { ...(node.properties || {}), enabled }
+  lf.value.setProperties(node.id, nextProperties)
+  if (selectedNode.value?.id === node.id) {
+    selectedNode.value.properties = nextProperties
+  }
+  if (nodeContextMenu.value.node?.id === node.id) {
+    nodeContextMenu.value.node.properties = nextProperties
+  }
+}
+
+// 配置面板开关
+const handleNodeEnabledChange = (enabled: boolean | string | number) => {
+  if (!selectedNode.value || isFixedNode(selectedNode.value)) return
+  setNodeEnabled(selectedNode.value, Boolean(enabled))
+}
+
+// 右键菜单：启用/禁用
+const handleContextMenuToggleEnabled = () => {
+  const node = nodeContextMenu.value.node
+  if (!node || isFixedNode(node)) return
+  const nextEnabled = node.properties.enabled === false
+  setNodeEnabled(node, nextEnabled)
+  closeNodeContextMenu()
+  ElMessage.success(nextEnabled ? '节点已启用' : '节点已禁用')
+}
+
+// 右键菜单：删除（保留原有确认流程）
+const handleContextMenuDelete = () => {
+  const node = nodeContextMenu.value.node
+  closeNodeContextMenu()
+  if (!node || isFixedNode(node)) {
+    ElMessage.warning('不能删除开始或结束节点')
+    return
+  }
+  ElMessageBox.confirm('确定要删除该节点吗？', '提示', {
+    confirmButtonText: '确定',
+    cancelButtonText: '取消',
+    type: 'warning'
+  }).then(() => {
+    lf.value?.deleteNode(node.id)
+    if (selectedNode.value?.id === node.id) {
+      selectedNode.value = null
+    }
+    ElMessage.success('节点已删除')
+  }).catch(() => {})
+}
+
 // 添加事件注册方法
 const registerEvents = () => {
   if (!lf.value) return
 
   lf.value.on('element:click', (data: { data: FlowNode }) => {
+    closeNodeContextMenu()
     selectedNode.value = data.data
   })
 
   lf.value.on('blank:click', () => {
+    closeNodeContextMenu()
     selectedNode.value = null
   })
 
@@ -437,22 +569,19 @@ const registerEvents = () => {
     // 不再自动确保初始流程节点
   })
 
-  // 删除节点时保护（右键菜单删除）
-  lf.value.on('node:contextmenu', (data) => {
+  // 节点右键菜单（启用/禁用、删除）
+  lf.value.on('node:contextmenu', (data: { e: MouseEvent; data: FlowNode }) => {
     data.e.preventDefault()
-    if (data.data.type === 'start' || data.data.type === 'end') {
-      ElMessage.warning('不能删除开始或结束节点')
-      return
+    data.e.stopPropagation()
+    const rect = container.value?.getBoundingClientRect()
+    const x = rect ? Math.max(0, Math.min(data.e.clientX - rect.left, rect.width - 170)) : data.e.clientX
+    const y = rect ? Math.max(0, Math.min(data.e.clientY - rect.top, rect.height - 130)) : data.e.clientY
+    nodeContextMenu.value = {
+      visible: true,
+      x,
+      y,
+      node: data.data
     }
-    ElMessageBox.confirm('确定要删除该节点吗？', '提示', {
-      confirmButtonText: '确定',
-      cancelButtonText: '取消',
-      type: 'warning'
-    }).then(() => {
-      lf.value?.deleteNode(data.data.id)
-      selectedNode.value = null
-      ElMessage.success('节点已删除')
-    }).catch(() => {})
   })
 
   // 节点删除：用于快捷键/批量删除/右键删除后统一处理（重排、重连、计数）
@@ -530,7 +659,7 @@ const registerEvents = () => {
 
       const moved = new Set<string>()
       for (const targetId of orphanedTargets) {
-        let cur = targetId
+        let cur: string | undefined = targetId
         while (cur && !moved.has(cur)) {
           moved.add(cur)
           gModel.moveNode(cur, 0, -100)
@@ -570,71 +699,6 @@ const registerEvents = () => {
       }
     }, 100)
   })
-}
-
-// 自定义普通节点
-class CustomNodeModel extends RectNodeModel {
-  initNodeData(data: any) {
-    super.initNodeData(data);
-    this.width = 180;
-    this.height = 40;
-    this.radius = 4;
-    
-    // 设置节点文本
-    if (typeof data.text === 'string') {
-      this.text.value = data.text;
-    } else if (data.properties?.name) {
-      const name = data.properties.name;
-      this.text.value = name.length > 25 ? name.substring(0, 25) + '...' : name;
-    } else {
-      this.text.value = '';
-    }
-  }
-
-  getNodeStyle() {
-    const style = super.getNodeStyle();
-    return {
-      ...style,
-      fill: '#fff',
-      stroke: '#409eff',
-      strokeWidth: 2
-    };
-  }
-
-  getTextStyle() {
-    const style = super.getTextStyle();
-    return {
-      ...style,
-      fontSize: 12,
-      lineHeight: 1.2,
-      overflowMode: 'autoWrap',
-      textAlign: 'center',
-      textBaseline: 'middle'
-    };
-  }
-
-  // 允许节点拖拽
-  isAllowMove() {
-    return true;
-  }
-}
-
-class CustomNode extends RectNode {
-  getShape() {
-    const { model } = this.props;
-    const { width, height, radius } = model;
-    const style = model.getNodeStyle();
-    
-    return h('rect', {
-      ...style,
-      width,
-      height,
-      x: -width / 2,
-      y: -height / 2,
-      rx: radius,
-      ry: radius
-    });
-  }
 }
 
 // 初始化流程 - 已移除自动创建节点逻辑
@@ -743,14 +807,30 @@ const registerNodes = () => {
                 };
               }
               
+              // 初始化桌面操作节点的默认属性
+              if (node.type === 'desktop' && !data.properties) {
+                data.properties = {
+                  actionType: 'click',
+                  x: 0,
+                  y: 0,
+                  button: 'left',
+                  clickCount: 1,
+                  text: '',
+                  typingDelay: 20,
+                  key: '',
+                  modifiers: [],
+                  scrollDirection: 'down',
+                  scrollAmount: 3,
+                  delay: 100
+                };
+              }
+
               // 初始化验证码节点的默认属性
               if (node.type === 'captcha' && !data.properties) {
                 data.properties = {
                   provider: 'dama2',
                   apiKey: '',
                   captchaType: 'normal',
-                  source: 'screenshot',
-                  selector: '',
                   variableName: 'captcha_result',
                   autoInput: false,
                   timeout: 30,
@@ -758,12 +838,47 @@ const registerNodes = () => {
                   onFailure: 'stop'
                 };
               }
+
+              // 初始化大模型节点的默认属性
+              if (node.type === 'llm' && !data.properties) {
+                data.properties = {
+                  inputSource: 'variable',
+                  inputVariable: '',
+                  inputText: '',
+                  systemPrompt: '',
+                  userPrompt: '',
+                  apiUrl: '',
+                  apiKey: '',
+                  model: '',
+                  requestFormat: 'openai',
+                  customHeaders: '',
+                  requestTemplate: '',
+                  responsePath: '',
+                  temperature: 0.7,
+                  maxTokens: 4096,
+                  timeout: 300,
+                  outputVariable: 'llm_result',
+                  outputFormat: 'text',
+                  syncLastExtract: true
+                };
+              }
             }
 
             getNodeStyle() {
               const style = super.getNodeStyle();
               const properties = this.properties;
-              
+
+              // 禁用节点：灰化 + 虚线边框，视觉上与启用节点区分
+              if (properties.enabled === false) {
+                return {
+                  ...style,
+                  fill: '#f5f5f5',
+                  stroke: '#c0c4cc',
+                  strokeWidth: 2,
+                  strokeDasharray: '4 3'
+                };
+              }
+
               // 根据进度改变边框颜色
               if (properties.progress !== undefined) {
                 if (properties.progress >= 100) {
@@ -776,8 +891,8 @@ const registerNodes = () => {
                 } else if (properties.progress > 0) {
                   return {
                     ...style,
-                    fill: '#ecf5ff',
-                    stroke: '#409eff',
+                    fill: '#fdf6ec',
+                    stroke: '#e6a23c',
                     strokeWidth: 2
                   };
                 }
@@ -789,6 +904,17 @@ const registerNodes = () => {
                 stroke: '#409eff',
                 strokeWidth: 2
               };
+            }
+
+            getTextStyle() {
+              const style = super.getTextStyle();
+              if (this.properties?.enabled === false) {
+                return {
+                  ...style,
+                  color: '#909399'
+                };
+              }
+              return style;
             }
 
             // 允许节点拖拽
@@ -829,8 +955,6 @@ const initLogicFlow = async () => {
       snapline: true,
       allowMoveNode: true,
       allowMoveEdge: true,
-      allowReconnect: true,
-      allowAppendTo: true,
       edgeType: 'polyline', // 使用折线边，更适合垂直布局
       overlapMode: 1, // 边的重叠模式
       keyboard: {
@@ -966,11 +1090,11 @@ const initLogicFlow = async () => {
     
     // 启用手动连接模式
     // 允许从节点的锦点拖拽出连接线
-    lf.value.on('anchor:dragstart', ({ data, nodeModel }) => {
+    lf.value.on('anchor:dragstart', ({ data }: { data: FlowNode }) => {
       console.log('开始拖拽连接线', data);
     });
     
-    lf.value.on('anchor:drop', ({ data, nodeModel }) => {
+    lf.value.on('anchor:drop', ({ data }: { data: FlowNode }) => {
       console.log('放下连接线', data);
     });
 
@@ -1005,17 +1129,28 @@ const handleDragStart = (event: DragEvent, node: NodeConfig) => {
   isDragging.value = true
 }
 
+// 将鼠标客户端坐标转换为 LogicFlow 图坐标与 DOM 覆盖层坐标
+// 画布缩放/平移后，clientX - rect.left 不再是图坐标，必须通过 LogicFlow 的变换换算
+const getDropPoint = (clientX: number, clientY: number) => {
+  if (!lf.value) {
+    return { graphX: clientX, graphY: clientY, domX: clientX, domY: clientY }
+  }
+  const point = lf.value.getPointByClient(clientX, clientY)
+  return {
+    graphX: point.canvasOverlayPosition.x,
+    graphY: point.canvasOverlayPosition.y,
+    domX: point.domOverlayPosition.x,
+    domY: point.domOverlayPosition.y
+  }
+}
+
 const handleDragOver = (event: DragEvent) => {
   event.preventDefault()
   
   if (!isDragging.value || !flowContainer.value) return
 
-  const rect = flowContainer.value.getBoundingClientRect()
-  const offsetX = event.clientX - rect.left
-  const offsetY = event.clientY - rect.top
-
-  // 更新高亮圆点位置
-  updateHighlightDots(offsetX, offsetY)
+  // 更新高亮圆点位置（统一按图坐标判定命中边、DOM 坐标渲染圆点）
+  updateHighlightDots(event.clientX, event.clientY)
 }
 
 const handleDrop = (event: DragEvent) => {
@@ -1034,15 +1169,7 @@ const handleDrop = (event: DragEvent) => {
 
   const dragNode = JSON.parse(data)
   const { clientX, clientY } = event
-  // 获取容器的位置信息
-  const rect = flowContainer.value?.getBoundingClientRect()
-  if (!rect) {
-    return
-  }
-
-  // 计算相对于容器的坐标
-  const offsetX = clientX - rect.left
-  const offsetY = clientY - rect.top
+  const { graphX: offsetX, graphY: offsetY } = getDropPoint(clientX, clientY)
 
   // 获取鼠标位置下的节点
   const point = {
@@ -1051,12 +1178,12 @@ const handleDrop = (event: DragEvent) => {
   }
 
   // 获取图数据
-  const graphData = lf.value.getGraphData()
+  const graphData = lf.value.getGraphData() as { nodes: GraphNode[]; edges: GraphEdge[] }
   const nodes = graphData.nodes || []
   const edges = graphData.edges || []
 
   // 检查是否在节点上
-  let targetNode = null
+  let targetNode: any = null
   for (const node of nodes) {
     const { x, y, width = 120, height = 40 } = node
     // 检查点是否在节点范围内
@@ -1072,7 +1199,7 @@ const handleDrop = (event: DragEvent) => {
   }
 
   // 创建节点数据
-  const nodeConfig = {
+  const nodeConfig: any = {
     type: dragNode.type,
     x: offsetX,
     y: offsetY,
@@ -1081,6 +1208,7 @@ const handleDrop = (event: DragEvent) => {
       name: dragNode.name,
       nodeType: dragNode.type,
       parentId: undefined,
+      enabled: true,
       // 浏览器节点的默认属性
       ...(dragNode.type === 'browser' ? {
         actionType: 'goto',
@@ -1090,6 +1218,21 @@ const handleDrop = (event: DragEvent) => {
         incognito: false,
         width: 1280,
         height: 800
+      } : {}),
+      // 桌面操作节点的默认属性
+      ...(dragNode.type === 'desktop' ? {
+        actionType: 'click',
+        x: 0,
+        y: 0,
+        button: 'left',
+        clickCount: 1,
+        text: '',
+        typingDelay: 20,
+        key: '',
+        modifiers: [],
+        scrollDirection: 'down',
+        scrollAmount: 3,
+        delay: 100
       } : {}),
       // 文件读取节点的默认属性
       ...(dragNode.type === 'fileReader' ? {
@@ -1106,7 +1249,7 @@ const handleDrop = (event: DragEvent) => {
         voiceText: '',
         voiceType: 'system',
         language: 'zh-CN',
-        voice: '',
+        voice: 'default',
         speed: 1.0,
         pitch: 1.0,
         volume: 0.8,
@@ -1115,15 +1258,38 @@ const handleDrop = (event: DragEvent) => {
       } : {}),
       // 电源控制节点的默认属性
       ...(dragNode.type === 'power' ? {
-        action: 'lock',
-        force: false
+        actionType: 'lock',
+        force: false,
+        description: ''
       } : {}),
+      // 视频转换节点的默认属性
       ...(dragNode.type === 'video-convert' ? {
         inputPath: '',
         outputFormat: 'mp4',
         outputDir: '',
         outputPath: '',
         overwrite: true
+      } : {}),
+      // 大模型节点的默认属性
+      ...(dragNode.type === 'llm' ? {
+        inputSource: 'variable',
+        inputVariable: '',
+        inputText: '',
+        systemPrompt: '',
+        userPrompt: '',
+        apiUrl: '',
+        apiKey: '',
+        model: '',
+        requestFormat: 'openai',
+        customHeaders: '',
+        requestTemplate: '',
+        responsePath: '',
+        temperature: 0.7,
+        maxTokens: 4096,
+        timeout: 300,
+        outputVariable: 'llm_result',
+        outputFormat: 'text',
+        syncLastExtract: true
       } : {})
     }
   }
@@ -1133,7 +1299,6 @@ const handleDrop = (event: DragEvent) => {
     // 设置父节点ID
     nodeConfig.properties.parentId = targetNode.id
 
-    // 获取当前循环节点的子节点数量
     const childCount = nodes.filter(n => n.properties.parentId === targetNode.id).length
 
     // 调整新节点的位置 - 竖向排列
@@ -1141,25 +1306,29 @@ const handleDrop = (event: DragEvent) => {
     nodeConfig.y = targetNode.y + 100 + childCount * 150 // 进一步增大间距
 
     // 添加新节点
-    const newNode = lf.value.addNode(nodeConfig)
+    lf.value.addNode(nodeConfig)
     // 不再自动创建连接，用户需要手动连接
 
     return
   }
 
-  // 检查是否在连接线上
-  let targetEdge = null
-  const highlightedEdgeId = getHighlightedEdgeId(offsetX, offsetY)
-  if (highlightedEdgeId) {
-    targetEdge = edges.find(edge => edge.id === highlightedEdgeId) || null
+  // 检查是否在连接线上（落在节点本体上时不视为连线，避免误插到相邻边）
+  let targetEdge: GraphEdge | null = null
+  if (!targetNode) {
+    const highlightedEdgeId = getHighlightedEdgeId(offsetX, offsetY)
+    if (highlightedEdgeId) {
+      targetEdge = edges.find(edge => edge.id === highlightedEdgeId) || null
+    }
   }
 
-  // 如果在连接线上，将新节点放在源节点正下方 100px 对齐，避免沿短边中点导致重叠
+  // 如果在连接线上，新节点对齐源节点 X，落在原目标节点 Y 上（目标及其下游整体下移）
   if (targetEdge) {
-    const sourceNode = nodes.find(n => n.id === targetEdge.sourceNodeId)
+    const activeEdge = targetEdge
+    const sourceNode = nodes.find(n => n.id === activeEdge.sourceNodeId)
+    const targetNode = nodes.find(n => n.id === activeEdge.targetNodeId)
     if (sourceNode) {
       nodeConfig.x = sourceNode.x
-      nodeConfig.y = sourceNode.y + 100
+      nodeConfig.y = targetNode ? targetNode.y : sourceNode.y + 100
     }
   }
 
@@ -1213,19 +1382,29 @@ const handleDrop = (event: DragEvent) => {
       })
     }
 
-    // ── 下游推开：插入节点后，把后面的节点整体下移，避免重叠 ──
+    // ── 下游推开：插入节点后，把目标节点及其所有下游整体下移，避免重叠 ──
     if (targetEdge) {
       const freshEdges = (lf.value.getGraphData().edges || []) as any[]
-      const sourceToTarget = new Map<string, string>()
-      for (const e of freshEdges) { sourceToTarget.set(e.sourceNodeId, e.targetNodeId) }
-      
-      let pushId: string | undefined = targetEdge.targetNodeId
+      const sourceToTargets = new Map<string, string[]>()
+      for (const e of freshEdges) {
+        const list = sourceToTargets.get(e.sourceNodeId) || []
+        list.push(e.targetNodeId)
+        sourceToTargets.set(e.sourceNodeId, list)
+      }
+
+      const moved = new Set<string>([newNode.id])
+      const queue = [targetEdge.targetNodeId]
       const gModel = (lf.value as any).graphModel
-      while (pushId) {
+      while (queue.length > 0) {
+        const pushId = queue.shift()!
+        if (moved.has(pushId)) continue
+        moved.add(pushId)
         if (gModel && typeof gModel.moveNode === 'function') {
           gModel.moveNode(pushId, 0, 100)
         }
-        pushId = sourceToTarget.get(pushId)
+        for (const nextId of sourceToTargets.get(pushId) || []) {
+          if (!moved.has(nextId)) queue.push(nextId)
+        }
       }
     }
 
@@ -1272,82 +1451,89 @@ const getProjectionPointOnLine = (
   return { x: projX, y: projY }
 }
 
-// 更新高亮圆点位置
-const updateHighlightDots = (offsetX: number, offsetY: number) => {
-  if (!lf.value) return
+// 获取边的实际折线路径点（与 CustomPolylineEdgeModel.getEdgePointPath 的渲染规则一致）
+const getEdgePolylinePoints = (edge: GraphEdge, nodes: GraphNode[]) => {
+  const sourceNode = nodes.find(n => n.id === edge.sourceNodeId)
+  const targetNode = nodes.find(n => n.id === edge.targetNodeId)
+  if (!sourceNode || !targetNode) return null
 
-  const graphData = lf.value.getGraphData()
+  const edgeModel = (lf.value as any)?.graphModel?.getEdgeModelById?.(edge.id)
+  const start = edgeModel?.startPoint || { x: sourceNode.x, y: sourceNode.y }
+  const end = edgeModel?.endPoint || { x: targetNode.x, y: targetNode.y }
+  const midY = (start.y + end.y) / 2
+  return [
+    { x: start.x, y: start.y },
+    { x: start.x, y: midY },
+    { x: end.x, y: midY },
+    { x: end.x, y: end.y }
+  ]
+}
+
+// 按实际折线路径查找离鼠标最近的连接线（图坐标），避免命中错误的边
+const findClosestEdge = (graphX: number, graphY: number) => {
+  if (!lf.value) return null
+
+  const graphData = lf.value.getGraphData() as { nodes: GraphNode[]; edges: GraphEdge[] }
   const nodes = graphData.nodes || []
   const edges = graphData.edges || []
-  const dots: Array<{x: number, y: number, edgeId: string}> = []
 
-  for (const edge of edges) {
-    const sourceNode = nodes.find(n => n.id === edge.sourceNodeId)
-    const targetNode = nodes.find(n => n.id === edge.targetNodeId)
-    if (!sourceNode || !targetNode) continue
-
-    // 计算点到连接线的距离
-    const distance = pointToLineDistance(
-      offsetX,
-      offsetY,
-      sourceNode.x,
-      sourceNode.y,
-      targetNode.x,
-      targetNode.y
-    )
-
-    // 如果距离小于25px，在鼠标位置的投影点显示圆点
-    if (distance < 25) {
-      const projectionPoint = getProjectionPointOnLine(
-        offsetX,
-        offsetY,
-        sourceNode.x,
-        sourceNode.y,
-        targetNode.x,
-        targetNode.y
-      )
-      
-      dots.push({
-        x: projectionPoint.x,
-        y: projectionPoint.y,
-        edgeId: edge.id
-      })
+  // 鼠标落在节点上时不应命中连线，与 handleDrop 的节点判定保持一致
+  for (const node of nodes) {
+    const { x, y, width = 120, height = 40 } = node
+    if (
+      graphX >= x - width / 2 && graphX <= x + width / 2 &&
+      graphY >= y - height / 2 && graphY <= y + height / 2
+    ) {
+      return null
     }
   }
 
-  highlightDots.value = dots
+  // 阈值按屏幕像素计，折算到图坐标后缩放画布也能保持一致的命中范围
+  const scale = lf.value.getTransform?.().SCALE_X || 1
+  const threshold = 25 / (scale || 1)
+
+  let closest: { edgeId: string; distance: number; point: { x: number; y: number } } | null = null
+  for (const edge of edges) {
+    const points = getEdgePolylinePoints(edge, nodes)
+    if (!points) continue
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i]
+      const b = points[i + 1]
+      const distance = pointToLineDistance(graphX, graphY, a.x, a.y, b.x, b.y)
+      if (distance < threshold && (!closest || distance < closest.distance)) {
+        closest = {
+          edgeId: edge.id,
+          distance,
+          point: getProjectionPointOnLine(graphX, graphY, a.x, a.y, b.x, b.y)
+        }
+      }
+    }
+  }
+  return closest
 }
 
 // 获取当前高亮的连接线ID
-const getHighlightedEdgeId = (offsetX: number, offsetY: number): string | null => {
-  if (!lf.value) return null
+const getHighlightedEdgeId = (graphX: number, graphY: number): string | null => {
+  return findClosestEdge(graphX, graphY)?.edgeId || null
+}
 
-  const graphData = lf.value.getGraphData()
-  const nodes = graphData.nodes || []
-  const edges = graphData.edges || []
-
-  for (const edge of edges) {
-    const sourceNode = nodes.find(n => n.id === edge.sourceNodeId)
-    const targetNode = nodes.find(n => n.id === edge.targetNodeId)
-    if (!sourceNode || !targetNode) continue
-
-    // 计算点到连接线的距离
-    const distance = pointToLineDistance(
-      offsetX,
-      offsetY,
-      sourceNode.x,
-      sourceNode.y,
-      targetNode.x,
-      targetNode.y
-    )
-
-    // 如果距离小于25px，认为鼠标在连接线上
-    if (distance < 25) {
-      return edge.id
-    }
+// 更新高亮圆点位置：与 handleDrop 使用同一套命中算法
+const updateHighlightDots = (clientX: number, clientY: number) => {
+  if (!lf.value) return
+  const { graphX, graphY, domX, domY } = getDropPoint(clientX, clientY)
+  const closest = findClosestEdge(graphX, graphY)
+  if (!closest) {
+    highlightDots.value = []
+    return
   }
 
-  return null
+  // 投影点从图坐标换算回 DOM 覆盖层坐标
+  const scale = lf.value.getTransform?.().SCALE_X || 1
+  highlightDots.value = [{
+    x: domX + (closest.point.x - graphX) * scale,
+    y: domY + (closest.point.y - graphY) * scale,
+    edgeId: closest.edgeId
+  }]
 }
 
 // 计算点到线段的距离
@@ -1388,14 +1574,6 @@ const pointToLineDistance = (
   const dx = x - xx
   const dy = y - yy
   return Math.sqrt(dx * dx + dy * dy)
-}
-
-// 更新节点名称
-const updateNodeName = () => {
-  if (!lf.value || !selectedNode.value) return
-  lf.value.setProperties(selectedNode.value.id, {
-    ...selectedNode.value.properties
-  })
 }
 
 // 更新节点属性
@@ -1588,7 +1766,7 @@ const handleRun = async () => {
     //   return
     // }
     
-    await flowExecutor.start(data.nodes)
+    await flowExecutor.start(data.nodes, data.edges)
     
     // 记录任务执行 - 暂时注释掉
     // licenseService.recordExecution()
@@ -1602,46 +1780,21 @@ const handleStop = async () => {
   await flowExecutor.stop()
 }
 
-// 系统电源控制快捷方法（与设置页保持一致的确认交互）
-const doPowerAction = async (fn: () => Promise<{ success: boolean; error?: string }>, confirmText: string) => {
-  try {
-    await ElMessageBox.confirm(confirmText, '请确认', {
-      confirmButtonText: '确定',
-      cancelButtonText: '取消',
-      type: 'warning',
-    })
-  } catch {
-    return
-  }
-
-  const res = await fn()
-  if (!res.success) {
-    ElMessage.error(res.error || '操作失败')
-  }
-}
-
-const confirmShutdown = (force: boolean) => doPowerAction(() => systemControl.shutdown(force), `确定要${force ? '强制' : ''}关机吗？`)
-const confirmRestart = (force: boolean) => doPowerAction(() => systemControl.restart(force), `确定要${force ? '强制' : ''}重启吗？`)
-const lockScreen = () => doPowerAction(() => systemControl.lock(), '确定要锁定屏幕吗？')
-const sleep = () => doPowerAction(() => systemControl.sleep(), '确定要让电脑进入睡眠吗？')
-
 // 视图控制方法
 const handleZoomIn = () => {
   if (!lf.value) return
-  const zoomInfo = lf.value.getTransform()
-  lf.value.setTransform({ ...zoomInfo, scale: zoomInfo.scale * 1.1 })
+  lf.value.zoom(lf.value.getTransform().SCALE_X * 1.1)
 }
 
 const handleZoomOut = () => {
   if (!lf.value) return
-  const zoomInfo = lf.value.getTransform()
-  lf.value.setTransform({ ...zoomInfo, scale: zoomInfo.scale * 0.9 })
+  lf.value.zoom(lf.value.getTransform().SCALE_X * 0.9)
 }
 
 const handleFitView = () => {
   if (!lf.value) return
-  lf.value.resetTransform()
-  lf.value.focusOn()
+  lf.value.resetZoom()
+  lf.value.translateCenter()
 }
 
 // 生命周期钩子
@@ -1660,9 +1813,12 @@ onMounted(async () => {
     flowContainer.value.addEventListener('drop', handleDrop)
   }
 
+  // 点击画布外区域关闭节点右键菜单
+  document.addEventListener('click', closeNodeContextMenu)
+
   // 监听节点进度
    if (window.electronAPI) {
-     window.electronAPI.on('node:progress', (event: any, { nodeId, progress, status }: any) => {
+     window.electronAPI.on('node:progress', (_event: any, { nodeId, progress, status }: any) => {
        if (!lf.value) return
        
        console.log(`[Progress] Node ${nodeId}: ${progress}% - ${status}`)
@@ -1701,13 +1857,24 @@ onUnmounted(() => {
     flowContainer.value.removeEventListener('dragover', handleDragOver)
     flowContainer.value.removeEventListener('drop', handleDrop)
   }
+  document.removeEventListener('click', closeNodeContextMenu)
 });
 
-// 处理流程生成
-const handleGenerateFlow = (nodes: any[]) => {
+// 处理智能录制流程生成
+const handleRecorderFlow = (nodes: any[]) => {
+  handleGenerateFlow(nodes, 'recorder');
+}
+
+// 处理流程生成（默认来自 AI 助手）
+const handleGenerateFlow = (nodes: any[], source: 'ai' | 'recorder' = 'ai') => {
   if (!lf.value) {
     console.error('LogicFlow实例未初始化，无法生成流程');
     ElMessage.error('设计器未准备好，请刷新页面重试');
+    return;
+  }
+
+  if (!Array.isArray(nodes) || nodes.length === 0) {
+    ElMessage.error('没有可生成的流程节点');
     return;
   }
   
@@ -1734,14 +1901,20 @@ const handleGenerateFlow = (nodes: any[]) => {
       lf.value.addNode(node);
     }
     
-    // 创建连接线 - 按顺序连接所有节点
-    for (let i = 0; i < nodes.length - 1; i++) {
+    // 创建连接线 - 仅连接顶层节点，控制流子节点通过 parentId 归属父节点
+    const topLevelNodes = nodes.filter(
+      (node: any) => !node?.properties?.parentId && node.type !== 'start' && node.type !== 'end'
+    )
+    const startNode = nodes.find((node: any) => node.type === 'start')
+    const endNode = nodes.find((node: any) => node.type === 'end')
+    const chain = [startNode, ...topLevelNodes, endNode].filter(Boolean)
+    for (let i = 0; i < chain.length - 1; i++) {
       lf.value.addEdge({
         type: 'polyline',
-        sourceNodeId: nodes[i].id,
-        targetNodeId: nodes[i + 1].id,
+        sourceNodeId: chain[i].id,
+        targetNodeId: chain[i + 1].id,
         properties: {}
-      });
+      })
     }
     
     // 自动适应视图 - 使用正确的API
@@ -1753,7 +1926,11 @@ const handleGenerateFlow = (nodes: any[]) => {
       lf.value.fitView();
     }
     
-    ElMessage.success('智能录制流程已生成');
+    ElMessage.success(
+      source === 'recorder'
+        ? '智能录制流程已生成'
+        : `AI 流程已生成，共 ${nodes.length} 个节点`
+    );
   } catch (error) {
     console.error('生成流程失败:', error);
     ElMessage.error(`生成流程失败: ${(error as Error).message}`);
@@ -2144,5 +2321,72 @@ const loadFlowFromDatabase = async (id: number) => {
   .status-text {
     @apply text-sm text-gray-500;
   }
+}
+
+.panel-sub__disabled {
+  font-size: 11px;
+  color: #e6a23c;
+  border: 1px solid rgba(230, 162, 60, 0.4);
+  border-radius: 999px;
+  padding: 2px 8px;
+  background: rgba(230, 162, 60, 0.12);
+  white-space: nowrap;
+}
+
+/* 节点右键菜单 */
+.node-context-menu {
+  position: absolute;
+  z-index: 50;
+  min-width: 150px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color-light);
+  background: var(--surface-color);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.15);
+}
+
+.node-context-menu__title {
+  font-size: 11px;
+  color: var(--text-color-secondary);
+  padding: 4px 10px 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 180px;
+}
+
+.node-context-menu__item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-color);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.node-context-menu__item:hover:not(:disabled) {
+  background: rgba(64, 158, 255, 0.12);
+}
+
+.node-context-menu__item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.node-context-menu__item--danger:hover:not(:disabled) {
+  background: rgba(245, 108, 108, 0.14);
+  color: #f56c6c;
+}
+
+.node-context-menu__divider {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--border-color-light);
 }
 </style>

@@ -126,9 +126,11 @@
                       {{ licenseStatus.status }}
                     </div>
                   </div>
-                  <div v-if="licenseStatus.expiryDate">
+                  <div v-if="licenseStatus.expiresAt">
                     <span class="text-sm text-gray-500 dark:text-gray-400">到期时间:</span>
-                    <div class="font-medium">{{ licenseStatus.expiryDate }}</div>
+                    <div class="font-medium">
+                      {{ new Date(licenseStatus.expiresAt).toLocaleDateString() }}
+                    </div>
                   </div>
                   <div v-if="licenseStatus.remainingDays !== undefined">
                     <span class="text-sm text-gray-500 dark:text-gray-400">剩余天数:</span>
@@ -142,9 +144,9 @@
                   <div>
                     <span class="text-sm text-gray-500 dark:text-gray-400">本月执行次数:</span>
                     <div class="font-medium">
-                      {{ licenseStatus.executionCount }} /
+                      {{ licenseStatus.monthlyExecutions }} /
                       {{
-                        licenseStatus.maxExecutions === -1 ? '无限制' : licenseStatus.maxExecutions
+                        licenseStatus.monthlyLimit === -1 ? '无限制' : licenseStatus.monthlyLimit
                       }}
                     </div>
                   </div>
@@ -603,11 +605,6 @@
       console.error('选择数据库路径出错:', error)
       ElMessage.error('选择数据库路径出错')
     }
-  }
-
-  // 选择目录
-  const selectDirectory = async () => {
-    // TODO: 调用 Electron 的选择目录对话框
   }
 
   // 备份数据

@@ -48,6 +48,16 @@
               show-password
             />
           </el-form-item>
+          <el-form-item v-if="config.provider" label="超时（秒）">
+            <el-input-number
+              v-model="config.requestTimeoutSec"
+              :min="10"
+              :max="1800"
+              :step="30"
+              :placeholder="300"
+            />
+            <div class="form-tip">本地模型响应较慢时可适当调大，默认 300 秒（5 分钟）</div>
+          </el-form-item>
           <el-form-item v-if="config.provider && config.provider !== 'custom'" label="模型">
             <div class="model-field">
               <el-select
@@ -158,6 +168,14 @@
     apiKey: string
     model?: string
     apiUrl?: string
+    requestTimeoutSec?: number
+    customName?: string
+    customHeaders?: string
+    requestFormat?: 'openai' | 'claude' | 'custom'
+    responseFormat?: string
+    customRequestTemplate?: string
+    customResponsePath?: string
+    maxTokens?: number
   }
 
   interface Message {
@@ -190,6 +208,7 @@
     provider: '',
     apiKey: '',
     model: '',
+    requestTimeoutSec: 300,
   })
 
   const messages = ref<Message[]>([])
@@ -396,7 +415,22 @@
       }
 
       if (savedConfig) {
-        config.value = savedConfig
+        const loaded = { ...savedConfig }
+        // 兼容旧版嵌套的 customModel 配置
+        if (loaded.customModel) {
+          loaded.requestFormat ??= loaded.customModel.requestFormat
+          loaded.customHeaders ??= loaded.customModel.customHeaders
+          loaded.customRequestTemplate ??= loaded.customModel.requestTemplate
+          loaded.customResponsePath ??= loaded.customModel.responsePath
+          loaded.customName ??= loaded.customModel.name
+          loaded.maxTokens ??= loaded.customModel.maxTokens
+          delete loaded.customModel
+        }
+        config.value = loaded
+        // 兼容旧配置：未保存过超时时默认 300 秒
+        if (!config.value.requestTimeoutSec) {
+          config.value.requestTimeoutSec = 300
+        }
         // 打开配置时同步最新模型列表
         loadModelList(true)
       }
@@ -409,12 +443,18 @@
   const saveConfig = async () => {
     try {
       if (!config.value.provider || !config.value.apiKey) {
-        ElMessage.warning('请填写完整的配置信息')
-        return
+        if (config.value.provider !== 'custom') {
+          ElMessage.warning('请填写完整的配置信息')
+          return
+        }
       }
 
       if (config.value.provider === 'custom' && !config.value.model?.trim()) {
         ElMessage.warning('请填写自定义 AI 的模型标识')
+        return
+      }
+      if (config.value.provider === 'custom' && !config.value.apiUrl?.trim()) {
+        ElMessage.warning('请填写自定义 AI 的 API 地址')
         return
       }
 
@@ -424,6 +464,7 @@
         apiKey: config.value.apiKey,
         model: config.value.model,
         apiUrl: config.value.apiUrl,
+        requestTimeoutSec: config.value.requestTimeoutSec ?? 300,
         customName: config.value.customName,
         customHeaders: config.value.customHeaders,
         requestFormat: config.value.requestFormat,
@@ -443,7 +484,8 @@
       showConfig.value = false
     } catch (error) {
       console.error('保存配置详细错误:', error)
-      ElMessage.error(`保存配置失败: ${error.message || '未知错误'}`)
+      const errorMessage = error instanceof Error ? error.message : '未知错误'
+      ElMessage.error(`保存配置失败: ${errorMessage}`)
     }
   }
 
@@ -466,7 +508,11 @@
     if (!userInput.value.trim() || isGenerating.value) return
 
     // 检查配置
-    if (!config.value.provider || !config.value.apiKey) {
+    if (
+      !config.value.provider ||
+      (config.value.provider !== 'custom' && !config.value.apiKey) ||
+      (config.value.provider === 'custom' && !config.value.apiUrl?.trim())
+    ) {
       ElMessage.warning('请先配置 AI 服务')
       showConfig.value = true
       return
@@ -495,25 +541,31 @@
         content: `已理解您的需求，正在生成以下流程：\n${flowDescription}`,
       })
 
-      // 生成流程节点
+      // 生成流程节点（解析失败会抛出错误，不会误报成功）
       const flowGenerator = new FlowGenerator()
       const nodes = await flowGenerator.generateFromDescription(flowDescription)
+
+      if (!Array.isArray(nodes) || nodes.length === 0) {
+        throw new Error('未能生成有效的流程节点，请重试或调整描述')
+      }
 
       // 触发流程生成事件
       emit('generate-flow', nodes)
 
-      ElMessage.success('流程生成成功！')
+      ElMessage.success(`流程生成成功，共 ${nodes.length} 个节点`)
 
       // 延迟关闭对话框
       setTimeout(() => {
         visible.value = false
       }, 1500)
     } catch (error: any) {
+      const errorMessage = error?.message || '请检查网络连接和 API 配置'
       messages.value.push({
         role: 'assistant',
-        content: `生成流程时出错：${error.message || '请检查网络连接和API配置'}`,
+        content: `生成流程时出错：${errorMessage}`,
       })
-      ElMessage.error('生成失败，请重试')
+      ElMessage.error(`流程生成失败：${errorMessage}`)
+      // 失败时保持对话框打开，便于用户查看原因并重试
     } finally {
       isGenerating.value = false
       scrollToBottom()

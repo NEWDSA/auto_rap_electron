@@ -131,11 +131,26 @@
 </template>
 
 <script setup lang="ts">
-  import { ref, computed, onMounted, nextTick, onUnmounted } from 'vue'
+  import { ref, computed, onMounted } from 'vue'
   import { ElMessageBox, ElMessage } from 'element-plus'
   import { useRouter } from 'vue-router'
   import { Search, RefreshRight, VideoPlay, VideoPause } from '@element-plus/icons-vue'
   import ScheduleComponent from './schedule.vue'
+
+  interface SchedulerTask {
+    id: number
+    name: string
+    [key: string]: any
+  }
+
+  interface StoredConfiguration {
+    id: number
+    name: string
+    content: string
+    created_at: string
+    updated_at?: string
+    [key: string]: any
+  }
 
   const router = useRouter()
 
@@ -204,7 +219,9 @@
       const schedulerResult = await window.electronAPI.invoke('scheduler:get-all-tasks')
       if (schedulerResult.success && schedulerResult.data && schedulerResult.data.length > 0) {
         // 过滤掉名为"test_connection"的测试任务
-        const filteredTasks = schedulerResult.data.filter(task => task.name !== 'test_connection')
+        const filteredTasks = schedulerResult.data.filter(
+          (task: SchedulerTask) => task.name !== 'test_connection'
+        )
         tasks.value = filteredTasks
         console.log('从调度器获取到任务数据(过滤后):', tasks.value.length)
         console.log(
@@ -219,13 +236,13 @@
           console.log('从配置数据库获取到数据:', configResult.data.length)
           console.log(
             '配置ID列表:',
-            configResult.data.map(c => c.id)
+            configResult.data.map((c: StoredConfiguration) => c.id)
           )
 
           // 将配置数据转换为任务格式（过滤掉测试任务）
           const configTasks = configResult.data
-            .filter(config => config.name !== 'test_connection')
-            .map((config: any) => {
+            .filter((config: StoredConfiguration) => config.name !== 'test_connection')
+            .map((config: StoredConfiguration) => {
               // 尝试解析存储的内容
               let content = null
               try {
@@ -241,6 +258,7 @@
                 name: config.name,
                 status: 'stopped',
                 nodes: content.nodes || [],
+                edges: content.edges || [],
                 createTime: new Date(config.created_at).getTime(),
                 lastRunTime: config.updated_at ? new Date(config.updated_at).getTime() : undefined,
                 executionCount: content.executionCount !== undefined ? content.executionCount : 0,
@@ -294,13 +312,6 @@
     if (!searchQuery.value) return tasks.value
     const query = searchQuery.value.toLowerCase()
     return tasks.value.filter(task => task.name.toLowerCase().includes(query))
-  })
-
-  // 分页后的任务数据
-  const paginatedTasks = computed(() => {
-    const start = (currentPage.value - 1) * pageSize.value
-    const end = start + pageSize.value
-    return filteredTasks.value.slice(start, end)
   })
 
   // 分页大小变化处理
@@ -551,7 +562,7 @@
   }
 
   // 调度设置保存回调
-  const handleScheduleSaved = (updatedTask: any) => {
+  const handleScheduleSaved = (_updatedTask: any) => {
     scheduleDialogVisible.value = false
     // 刷新任务列表
     loadTasksFromDatabase()

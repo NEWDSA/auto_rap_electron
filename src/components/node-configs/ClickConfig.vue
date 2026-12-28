@@ -86,9 +86,10 @@
         handleChange()
         ElMessage.success('元素选择成功')
       }
-    } catch (error) {
+    } catch (error: unknown) {
       console.error('选择元素失败:', error)
-      ElMessage.error(error.message || '选择元素失败')
+      const message = error instanceof Error ? error.message : String(error)
+      ElMessage.error(message || '选择元素失败')
     } finally {
       isSelecting.value = false
     }

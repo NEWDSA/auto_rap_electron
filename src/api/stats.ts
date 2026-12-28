@@ -5,14 +5,6 @@ export interface StatsData {
   successRate: number
 }
 
-declare global {
-  interface Window {
-    electronAPI: {
-      invoke(channel: string, ...args: any[]): Promise<any>
-    }
-  }
-}
-
 export async function getStats(): Promise<StatsData> {
   return await window.electronAPI.invoke('get-stats')
 }
