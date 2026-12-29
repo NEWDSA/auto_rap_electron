@@ -1,4 +1,4 @@
-import { BrowserWindow, WebContents, Notification, session } from 'electron'
+import { BrowserWindow, WebContents, Notification, session, Session, DownloadItem } from 'electron'
 import type { FlowEdge, FlowNode, NodeProperties } from '../src/types/node-config'
 import { EmailService } from './email-service'
 import { executeDesktopNode } from './desktop-automation'
@@ -9,6 +9,27 @@ import { app } from 'electron'
 
 // Session 持久化分区名称（Cookie/localStorage 自动存到磁盘）
 const PERSIST_PARTITION = 'persist:automation'
+
+/** 需要自动化浏览器窗口的节点类型（collect-images 加入；download-file 仅 click 模式需要，见 nodeNeedsBrowser） */
+const BROWSER_NODE_TYPES: string[] = [
+  'browser', 'click', 'extract', 'keyboard', 'mouse', 'scroll', 'screenshot', 'input', 'captcha', 'collect-images'
+]
+
+/** click 模式等待 will-download 的 FIFO 队列项 */
+interface PendingDownload {
+  nodeId: string
+  target: string
+  saveDirRaw: string
+  overwrite: 'rename' | 'overwrite' | 'skip'
+  useSuggestedName: boolean
+  skipped: boolean
+  waitComplete: boolean
+  timeoutMs: number
+  startTimer: NodeJS.Timeout | null
+  completeTimer: NodeJS.Timeout | null
+  resolve: (path: string) => void
+  reject: (error: Error) => void
+}
 
 /** 任务被人工中断（停止任务 / 人工打开编辑浏览器抢占）时抛出的专用错误 */
 export class TaskStoppedError extends Error {
@@ -35,6 +56,14 @@ export class AutomationController {
   private pickerLock: boolean = false
   private pickerPromiseState: 'pending' | 'resolved' | 'rejected' | null = null
   private lastExtractedData: any = null
+
+  // 下载节点状态：will-download 监听唯一注册、FIFO 匹配、可中断
+  private downloadListenerRegistered: boolean = false
+  private downloadListenerSession: Session | null = null
+  private downloadListener: ((event: any, item: DownloadItem) => void) | null = null
+  private pendingDownloads: PendingDownload[] = []
+  private activeDownloadItems: Set<DownloadItem> = new Set()
+  private activeUrlDownload: { controller: AbortController; reason: string } | null = null
 
   // ==================== Session 管理 ====================
 
@@ -274,6 +303,100 @@ export class AutomationController {
     throw new Error('等待页面加载超时')
   }
 
+  /**
+   * 执行动作并按需等待随之触发的页面导航。
+   *
+   * 与旧的「无条件等 did-finish-load / 固定超时」不同：
+   * - 监听器在动作执行前就已注册，避免页面加载很快时错过事件；
+   * - 动作完成后若在 idleMs 内没有任何导航开始，立即返回（不再空等到超时）；
+   * - 一旦导航开始，最多等待 timeoutMs，直到 did-finish-load / did-fail-load / did-stop-loading。
+   */
+  private async runWithNavigationWait(
+    webContents: WebContents,
+    action: () => void | Promise<void>,
+    timeoutMs: number,
+    idleMs = 300
+  ): Promise<void> {
+    let navigated = false
+    let finished = false
+    let resolveDone: () => void = () => {}
+    const done = new Promise<void>(resolve => {
+      resolveDone = resolve
+    })
+    let idleTimer: NodeJS.Timeout | null = null
+    let maxTimer: NodeJS.Timeout | null = null
+
+    const cleanup = () => {
+      if (finished) return
+      finished = true
+      if (idleTimer) {
+        clearTimeout(idleTimer)
+        idleTimer = null
+      }
+      if (maxTimer) {
+        clearTimeout(maxTimer)
+        maxTimer = null
+      }
+      try {
+        if (!webContents.isDestroyed()) {
+          webContents.removeListener('did-start-loading', onStart)
+          webContents.removeListener('did-navigate', onStart)
+          webContents.removeListener('did-navigate-in-page', onInPage)
+          webContents.removeListener('did-finish-load', onLoadEnd)
+          webContents.removeListener('did-fail-load', onLoadEnd)
+          webContents.removeListener('did-stop-loading', onLoadEnd)
+        }
+      } catch {}
+      resolveDone()
+    }
+
+    const armMax = () => {
+      if (maxTimer) return
+      maxTimer = setTimeout(cleanup, Math.max(1, timeoutMs))
+    }
+    const onStart = () => {
+      navigated = true
+      if (idleTimer) {
+        clearTimeout(idleTimer)
+        idleTimer = null
+      }
+      armMax()
+    }
+    const onInPage = () => {
+      navigated = true
+      if (idleTimer) clearTimeout(idleTimer)
+      armMax()
+      // 同页路由变化没有完整的 did-finish-load，短暂停顿后收尾
+      idleTimer = setTimeout(cleanup, 100)
+    }
+    const onLoadEnd = () => {
+      if (navigated) cleanup()
+    }
+
+    try {
+      if (!webContents.isDestroyed()) {
+        webContents.on('did-start-loading', onStart)
+        webContents.on('did-navigate', onStart)
+        webContents.on('did-navigate-in-page', onInPage)
+        webContents.on('did-finish-load', onLoadEnd)
+        webContents.on('did-fail-load', onLoadEnd)
+        webContents.on('did-stop-loading', onLoadEnd)
+      }
+      await action()
+    } catch (error) {
+      cleanup()
+      throw error
+    }
+
+    if (!finished) {
+      if (!navigated) {
+        if (idleTimer) clearTimeout(idleTimer)
+        idleTimer = setTimeout(cleanup, Math.max(1, idleMs))
+      }
+      await done
+    }
+  }
+
   /** 节点是否启用：旧流程缺少 enabled 字段时默认启用 */
   private isNodeEnabled(node: FlowNode): boolean {
     return node?.properties?.enabled !== false
@@ -367,8 +490,7 @@ export class AutomationController {
 
       // 检查是否需要浏览器窗口（只有启用的浏览器相关节点才需要）
       const needsBrowser = nodes.some(node =>
-        this.isNodeEnabled(node) &&
-        ['browser', 'click', 'extract', 'keyboard', 'mouse', 'scroll', 'screenshot', 'input', 'captcha'].includes(node.type)
+        this.isNodeEnabled(node) && this.nodeNeedsBrowser(node)
       )
 
       if (needsBrowser) {
@@ -388,6 +510,8 @@ export class AutomationController {
         });
 
         this.webContents = this.browserWindow.webContents;
+        // 在持久化 session 上唯一注册 will-download（供 click 模式按 FIFO 匹配 DownloadItem）
+        this.ensureWillDownloadListener();
         console.log('浏览器窗口创建成功');
 
         // 被控窗口先加载空白页，避免被主窗口 dev 页面（设计器）污染
@@ -474,6 +598,8 @@ export class AutomationController {
    * - 不修改 stoppedManually，供任务成功收尾与 stop() 共用
    */
   private closeBrowserWindow(): void {
+    // 关闭窗口 / stop() 时取消所有进行中的下载，避免残留 Promise 与 .part 文件
+    this.cancelAllDownloads('任务已被人工停止')
     const win = this.browserWindow
     if (!win) return
     this.browserWindow = null
@@ -491,6 +617,556 @@ export class AutomationController {
     this.isRunning = false
     this.stoppedManually = true
     this.closeBrowserWindow()
+  }
+
+  // ==================== 图片采集与文件下载（P0 节点） ====================
+
+  /** 节点是否需要自动化浏览器窗口（download-file 仅 click 模式需要） */
+  private nodeNeedsBrowser(node: FlowNode): boolean {
+    const props = node.properties as any
+    return BROWSER_NODE_TYPES.includes(node.type) ||
+      ((node.type as string) === 'download-file' && props?.downloadMode === 'click')
+  }
+
+  /** 复用视频下载节点的主窗口查找逻辑，上报 node:progress */
+  private emitNodeProgress(nodeId: string, progress: number, status: string): void {
+    try {
+      const windows = BrowserWindow.getAllWindows()
+      const mainWindow = windows.find(w =>
+        (w.webContents.getURL().includes('localhost') || w.webContents.getURL().includes('file://')) &&
+        w !== this.browserWindow
+      )
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('node:progress', {
+          taskId: this.currentTaskId,
+          nodeId,
+          progress,
+          status
+        })
+      }
+    } catch (e) {
+      console.warn('发送节点进度失败:', e)
+    }
+  }
+
+  /** 清洗文件名：去除非法字符、控制字符、前导点、Windows 保留名 */
+  private sanitizeFileName(raw: string): string {
+    let name = String(raw || '')
+      .replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '_')
+      .replace(/^\.+/, '')
+      .replace(/\s+$/g, '')
+      .trim()
+    if (!name) name = 'download'
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(name)) name = `_${name}`
+    return name.slice(0, 180)
+  }
+
+  /** 解析 Content-Disposition（优先 filename* RFC5987，其次 filename），只取 basename */
+  private parseContentDispositionFileName(header?: string | string[]): string {
+    const cd = Array.isArray(header) ? header.join('; ') : (header || '')
+    if (!cd) return ''
+    const extMatch = cd.match(/filename\*\s*=\s*[^']*'[^']*'([^;]+)/i) ||
+      cd.match(/filename\*\s*=\s*([^;]+)/i)
+    if (extMatch) {
+      const raw = extMatch[1].trim().replace(/^["']|["']$/g, '')
+      try { return decodeURIComponent(raw) } catch { return raw }
+    }
+    const match = cd.match(/filename\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s]+))/i)
+    if (match) {
+      const raw = match[1] ?? match[2] ?? match[3] ?? ''
+      try { return decodeURIComponent(raw) } catch { return raw }
+    }
+    return ''
+  }
+
+  /** 路径安全校验 + 目录创建 + rename/overwrite/skip 冲突处理 */
+  private resolveSafeDownloadPath(
+    saveDirRaw: string,
+    desiredFileName: string | undefined,
+    overwrite: 'rename' | 'overwrite' | 'skip'
+  ): { target: string; skipped: boolean } {
+    const saveDir = path.resolve(interpolateVariables(saveDirRaw, this.variables))
+    const name = this.sanitizeFileName(desiredFileName || 'download')
+    const ensureInside = (candidate: string): string => {
+      const rel = path.relative(saveDir, candidate)
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        throw new Error(`下载路径越界: ${candidate} 不在保存目录 ${saveDir} 内`)
+      }
+      return candidate
+    }
+    ensureInside(path.resolve(saveDir, name))
+    fs.mkdirSync(saveDir, { recursive: true })
+    const initialTarget = ensureInside(path.resolve(saveDir, name))
+    if (!fs.existsSync(initialTarget)) return { target: initialTarget, skipped: false }
+    if (overwrite === 'overwrite') return { target: initialTarget, skipped: false }
+    if (overwrite === 'skip') return { target: initialTarget, skipped: true }
+    const ext = path.extname(name)
+    const stem = name.slice(0, name.length - ext.length)
+    for (let i = 1; i < 10000; i++) {
+      const candidate = ensureInside(path.resolve(saveDir, `${stem}_${i}${ext}`))
+      if (!fs.existsSync(candidate)) return { target: candidate, skipped: false }
+    }
+    throw new Error(`同目录下重名文件过多，无法生成唯一文件名: ${name}`)
+  }
+
+  /** 成功下载后写入 outputVariable、lastDownloadPath 及批量累加 downloadPaths */
+  private recordDownloadResult(outputVariable: string, finalPath: string): void {
+    const varName = (outputVariable || 'downloadPath').trim()
+    this.variables[varName] = finalPath
+    this.variables['lastDownloadPath'] = finalPath
+    const prev = Array.isArray(this.variables['downloadPaths'])
+      ? this.variables['downloadPaths'].filter((p: any) => typeof p === 'string')
+      : []
+    this.variables['downloadPaths'] = [...prev, finalPath]
+    console.log(`下载路径已写入变量: ${varName} / lastDownloadPath / downloadPaths -> ${finalPath}`)
+  }
+
+  /** 在持久化 session 上唯一注册一次 will-download，FIFO 匹配 DownloadItem */
+  private ensureWillDownloadListener(): void {
+    const ses = this.webContents?.session || this.getAutomationSession()
+    if (this.downloadListenerRegistered && this.downloadListenerSession === ses) return
+    if (this.downloadListenerRegistered) this.teardownWillDownloadListener()
+
+    const handler = (event: any, item: DownloadItem) => {
+      const pending = this.pendingDownloads.shift()
+      // 非 download-file(click) 触发的下载不干预，避免污染其它下载行为
+      if (!pending) return
+      if (pending.startTimer) { clearTimeout(pending.startTimer); pending.startTimer = null }
+      // 未指定 fileName 时沿用服务端/URL 建议名（item.getFilename()），同步完成路径安全校验
+      let target = pending.target
+      if (pending.useSuggestedName) {
+        try {
+          const resolved = this.resolveSafeDownloadPath(
+            pending.saveDirRaw, item.getFilename() || undefined, pending.overwrite
+          )
+          if (resolved.skipped) {
+            pending.skipped = true
+            try { item.cancel() } catch {}
+            pending.resolve(resolved.target)
+            return
+          }
+          target = resolved.target
+          pending.target = target
+        } catch (e: any) {
+          try { item.cancel() } catch {}
+          pending.reject(new Error(`解析下载路径失败: ${e?.message || e}`))
+          return
+        }
+      }
+      // Electron 要求 setSavePath 在 will-download 回调内同步调用
+      try {
+        item.setSavePath(target)
+      } catch (e: any) {
+        try { item.cancel() } catch {}
+        pending.reject(new Error(`设置下载保存路径失败: ${e?.message || e}`))
+        return
+      }
+      this.activeDownloadItems.add(item)
+      if (!pending.waitComplete) {
+        item.once('done', () => this.activeDownloadItems.delete(item))
+        pending.resolve(target)
+        return
+      }
+      let settled = false
+      let onDone: ((e: any, state: string) => void) | null = null
+      let onUpdated: ((e: any, state: string) => void) | null = null
+      const settle = (err?: Error) => {
+        if (settled) return
+        settled = true
+        if (pending.completeTimer) { clearTimeout(pending.completeTimer); pending.completeTimer = null }
+        if (onDone) item.removeListener('done', onDone)
+        if (onUpdated) item.removeListener('updated', onUpdated)
+        this.activeDownloadItems.delete(item)
+        if (err) {
+          pending.reject(err)
+        } else {
+          pending.resolve(pending.target)
+        }
+      }
+      onUpdated = (_e: any, _state: string) => {
+        if (settled) return
+        const total = item.getTotalBytes()
+        const received = item.getReceivedBytes()
+        if (total > 0) {
+          const pct = Math.min(99, Math.floor(received / total * 100))
+          this.emitNodeProgress(pending.nodeId, pct, `下载中 ${pct}%`)
+        } else {
+          this.emitNodeProgress(pending.nodeId, 0, `下载中 ${received} 字节`)
+        }
+      }
+      onDone = (_e: any, state: string) => {
+        settle(state === 'completed' ? undefined : new Error(`下载未完成: ${state}`))
+      }
+      item.on('updated', onUpdated)
+      item.once('done', onDone)
+      pending.completeTimer = setTimeout(() => {
+        if (settled) return
+        try { item.cancel() } catch {}
+        settle(new Error(`下载超时（${Math.round(pending.timeoutMs / 1000)} 秒）`))
+      }, pending.timeoutMs)
+    }
+
+    ses.on('will-download', handler)
+    this.downloadListenerRegistered = true
+    this.downloadListenerSession = ses
+    this.downloadListener = handler
+  }
+
+  /** 解绑 will-download，避免重复监听与跨任务残留 */
+  private teardownWillDownloadListener(): void {
+    if (this.downloadListenerRegistered && this.downloadListenerSession && this.downloadListener) {
+      try {
+        this.downloadListenerSession.removeListener('will-download', this.downloadListener)
+      } catch {}
+    }
+    this.downloadListenerRegistered = false
+    this.downloadListenerSession = null
+    this.downloadListener = null
+  }
+
+  private removePendingDownload(pending: PendingDownload): void {
+    const idx = this.pendingDownloads.indexOf(pending)
+    if (idx >= 0) this.pendingDownloads.splice(idx, 1)
+    if (pending.startTimer) { clearTimeout(pending.startTimer); pending.startTimer = null }
+    if (pending.completeTimer) { clearTimeout(pending.completeTimer); pending.completeTimer = null }
+  }
+
+  /** stop()/closeBrowserWindow() 时中断 URL 下载与 click 下载，reject 所有 pending */
+  private cancelAllDownloads(reason: string): void {
+    if (this.activeUrlDownload) {
+      this.activeUrlDownload.reason = reason
+      this.activeUrlDownload.controller.abort()
+      this.activeUrlDownload = null
+    }
+    const pending = this.pendingDownloads.splice(0)
+    for (const p of pending) {
+      if (p.startTimer) clearTimeout(p.startTimer)
+      if (p.completeTimer) clearTimeout(p.completeTimer)
+      p.reject(this.stoppedManually ? new TaskStoppedError(reason) : new Error(reason))
+    }
+    for (const item of Array.from(this.activeDownloadItems)) {
+      try { item.cancel() } catch {}
+    }
+    this.activeDownloadItems.clear()
+    this.teardownWillDownloadListener()
+  }
+
+  /** 采集页面图片地址：selector 批量取值、URL 补全、去重、写变量 */
+  private async executeCollectImagesNode(node: FlowNode): Promise<void> {
+    const props = (node.properties || {}) as any
+    const selectorRaw = typeof props.selector === 'string' ? props.selector.trim() : ''
+    if (!selectorRaw) throw new Error('采集图片节点未配置 selector')
+    const selector = interpolateVariables(selectorRaw, this.variables)
+    const attr = ['auto', 'src', 'data-src', 'background-image'].includes(props.attr)
+      ? props.attr as 'auto' | 'src' | 'data-src' | 'background-image'
+      : 'auto'
+    const baseUrl = interpolateVariables(props.baseUrl || '', this.variables) || this.webContents!.getURL()
+    const dedupe = props.dedupe !== false
+    const timeout = Math.max(1, Number(props.timeout) || 30)
+    const varName = ((props.outputVariable as string) || 'imageUrls').trim()
+
+    this.emitNodeProgress(node.id, 0, '开始采集图片')
+    const deadline = Date.now() + timeout * 1000
+    let found = false
+    while (!found) {
+      if (!this.isRunning || this.stoppedManually) throw new TaskStoppedError('任务已被人工停止')
+      found = await this.webContents!.executeJavaScript(`!!document.querySelector(${JSON.stringify(selector)})`)
+      if (!found) {
+        if (Date.now() >= deadline) {
+          throw new Error(`采集图片超时：${timeout} 秒内未找到元素 ${selector}`)
+        }
+        await new Promise(r => setTimeout(r, 100))
+      }
+    }
+
+    const extractScript = `
+      (function (selector, attr, baseUrl) {
+        const out = [];
+        const nodes = Array.from(document.querySelectorAll(selector));
+        const toUrl = (raw) => {
+          if (!raw) return null;
+          let s = String(raw).trim();
+          if (!s || /^(none|transparent|inherit|initial)$/i.test(s)) return null;
+          const bg = s.match(/url\\(\\s*(['"]?)(.*?)\\1\\s*\\)/i);
+          if (bg) s = (bg[2] || '').trim();
+          if (!s || /^(none|transparent|inherit|initial)$/i.test(s)) return null;
+          if (/^javascript:/i.test(s)) return null;
+          // 缺协议头的域名：example.com/a.png -> https://example.com/a.png
+          const hasScheme = /^[a-z][a-z0-9+.-]*:\\/\\//i.test(s) || /^(data|blob):/i.test(s);
+          if (!hasScheme && !s.startsWith('//') && /^[a-z0-9.-]+\\.[a-z]{2,}(?:[:\\/?#]|$)/i.test(s)) {
+            const proto = String(baseUrl || location.href).match(/^(https?:)/i);
+            s = (proto ? proto[1] : 'https:') + '//' + s;
+          }
+          try { return new URL(s, baseUrl || location.href).href; } catch (e) { return null; }
+        };
+        for (const el of nodes) {
+          let raw = null;
+          if (attr === 'src') raw = el.getAttribute('src');
+          else if (attr === 'data-src') raw = el.getAttribute('data-src');
+          else if (attr === 'background-image') raw = window.getComputedStyle(el).backgroundImage;
+          else {
+            raw = el.getAttribute('src') || el.getAttribute('data-src');
+            if (!raw) {
+              const bg = window.getComputedStyle(el).backgroundImage;
+              if (bg && !/^none$/i.test(bg.trim())) raw = bg;
+            }
+          }
+          const url = toUrl(raw);
+          if (url) out.push(url);
+        }
+        return out;
+      })(${JSON.stringify(selector)}, ${JSON.stringify(attr)}, ${JSON.stringify(baseUrl)})
+    `
+    let urls: any = await this.webContents!.executeJavaScript(extractScript)
+    if (!Array.isArray(urls)) urls = []
+    urls = (urls as string[]).filter((u: any) => typeof u === 'string' && u.trim().length > 0)
+    if (dedupe) urls = Array.from(new Set(urls))
+
+    this.variables[varName] = urls
+    this.lastExtractedData = urls
+    this.emitNodeProgress(node.id, 100, `采集完成 (${urls.length} 张)`)
+    console.log(`采集图片完成，结果已写入变量: ${varName} (${urls.length} 个地址)`)
+  }
+
+  private async executeDownloadFileNode(node: FlowNode): Promise<void> {
+    const props = (node.properties || {}) as any
+    const saveDirRaw = typeof props.saveDir === 'string' ? props.saveDir : ''
+    if (!saveDirRaw.trim()) throw new Error('下载文件节点未配置 saveDir')
+    const mode = props.downloadMode === 'click' ? 'click' : 'url'
+    const overwrite = (['rename', 'overwrite', 'skip'].includes(props.overwrite)
+      ? props.overwrite : 'rename') as 'rename' | 'overwrite' | 'skip'
+    const waitComplete = props.waitComplete !== false
+    const timeout = Math.max(1, Number(props.timeout) || 300)
+    const clickTimeout = Math.max(1, Number(props.clickTimeout) || 30)
+    const reuseSession = props.reuseSession !== false
+    const outputVariable = ((props.outputVariable as string) || 'downloadPath').trim()
+    const fileName = props.fileName
+      ? interpolateVariables(String(props.fileName), this.variables)
+      : undefined
+
+    if (mode === 'click') {
+      const selector = interpolateVariables(String(props.selector || ''), this.variables)
+      await this.downloadFileByClick(
+        node, selector, saveDirRaw, fileName, overwrite, waitComplete, timeout, clickTimeout, outputVariable
+      )
+    } else {
+      const url = interpolateVariables(String(props.url || ''), this.variables)
+      await this.downloadFileByUrl(
+        node, url, saveDirRaw, fileName, overwrite, reuseSession, timeout, outputVariable
+      )
+    }
+  }
+
+  /** url 模式：axios stream + 复用 session Cookie，.part 落盘后 rename */
+  private async downloadFileByUrl(
+    node: FlowNode,
+    url: string,
+    saveDirRaw: string,
+    fileName: string | undefined,
+    overwrite: 'rename' | 'overwrite' | 'skip',
+    reuseSession: boolean,
+    timeout: number,
+    outputVariable: string
+  ): Promise<void> {
+    if (!url) throw new Error('下载文件(url 模式)未配置 url')
+    let parsedUrl: URL
+    try { parsedUrl = new URL(url) } catch { throw new Error(`下载链接无效: ${url}`) }
+    if (!/^https?:$/i.test(parsedUrl.protocol)) {
+      throw new Error(`不支持的下载协议: ${parsedUrl.protocol}`)
+    }
+
+    const headers: Record<string, string> = {}
+    if (reuseSession) {
+      try {
+        const cookies = await this.getAutomationSession().cookies.get({ url: parsedUrl.href })
+        if (cookies.length) headers['Cookie'] = cookies.map(c => `${c.name}=${c.value}`).join('; ')
+      } catch (e) {
+        console.warn('读取自动化 Session Cookie 失败:', e)
+      }
+    }
+    const referer = this.webContents?.getURL?.() || ''
+    if (/^https?:\/\//i.test(referer)) headers['Referer'] = referer
+    const ua = this.webContents?.getUserAgent?.()
+    if (ua) headers['User-Agent'] = ua
+
+    const axios = (await import('axios')).default
+    const state = { controller: new AbortController(), reason: '' }
+    this.activeUrlDownload = state
+    const timer = setTimeout(() => {
+      state.reason = `下载超时（${timeout} 秒）`
+      state.controller.abort()
+    }, timeout * 1000)
+
+    this.emitNodeProgress(node.id, 0, '开始下载')
+    try {
+      const response = await axios.get<any>(parsedUrl.href, {
+        responseType: 'stream',
+        headers,
+        signal: state.controller.signal,
+        maxRedirects: 10,
+        validateStatus: () => true
+      })
+      if (response.status < 200 || response.status >= 300) {
+        try { response.data?.destroy?.() } catch {}
+        throw new Error(`下载失败: HTTP ${response.status} ${response.statusText || ''} (${parsedUrl.href})`)
+      }
+
+      const cdName = this.parseContentDispositionFileName(response.headers['content-disposition'])
+      let urlName = ''
+      try { urlName = decodeURIComponent(parsedUrl.pathname.split('/').filter(Boolean).pop() || '') } catch {}
+      const resolved = this.resolveSafeDownloadPath(saveDirRaw, fileName || cdName || urlName || 'download', overwrite)
+      if (resolved.skipped) {
+        try { response.data?.destroy?.() } catch {}
+        this.recordDownloadResult(outputVariable, resolved.target)
+        this.emitNodeProgress(node.id, 100, '跳过已存在文件')
+        return
+      }
+      const target = resolved.target
+      const partPath = `${target}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.part`
+      let partCreated = false
+      try {
+        await new Promise<void>((resolvePromise, rejectPromise) => {
+          const stream = response.data as NodeJS.ReadableStream & { destroy?: (e?: Error) => void }
+          const writer = fs.createWriteStream(partPath)
+          partCreated = true
+          const total = Number(response.headers['content-length']) || 0
+          let received = 0
+          let lastPct = -1
+          const onAbort = () => fail(new Error(state.reason || '下载已取消'))
+          const cleanup = () => {
+            state.controller.signal.removeEventListener('abort', onAbort)
+          }
+          const fail = (err: Error) => {
+            cleanup()
+            try { writer.destroy() } catch {}
+            try { stream.destroy?.() } catch {}
+            rejectPromise(err)
+          }
+          state.controller.signal.addEventListener('abort', onAbort, { once: true })
+          stream.on('data', (chunk: Buffer) => {
+            received += chunk.length
+            if (total > 0) {
+              const pct = Math.min(99, Math.floor((received / total) * 100))
+              if (pct !== lastPct) {
+                lastPct = pct
+                this.emitNodeProgress(node.id, pct, `下载中 ${pct}%`)
+              }
+            }
+          })
+          stream.on('error', fail)
+          writer.on('error', fail)
+          writer.on('finish', () => { cleanup(); resolvePromise() })
+          stream.pipe(writer)
+        })
+        if (this.stoppedManually) throw new TaskStoppedError('任务已被人工停止')
+        if (overwrite === 'overwrite' && fs.existsSync(target)) fs.unlinkSync(target)
+        fs.renameSync(partPath, target)
+        partCreated = false
+        this.recordDownloadResult(outputVariable, target)
+        this.emitNodeProgress(node.id, 100, '下载完成')
+        console.log(`URL 下载完成: ${target}`)
+      } finally {
+        if (partCreated) {
+          try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath) } catch {}
+        }
+      }
+    } catch (error: any) {
+      if (state.controller.signal.aborted) {
+        throw this.stoppedManually
+          ? new TaskStoppedError('任务已被人工停止')
+          : new Error(state.reason || '下载已取消')
+      }
+      throw new Error(`URL 下载失败 (${parsedUrl.href}): ${error?.message || error}`)
+    } finally {
+      clearTimeout(timer)
+      if (this.activeUrlDownload === state) this.activeUrlDownload = null
+    }
+  }
+
+  /** click 模式：唯一 will-download 监听 + FIFO PendingDownload 队列 */
+  private async downloadFileByClick(
+    node: FlowNode,
+    selector: string,
+    saveDirRaw: string,
+    fileName: string | undefined,
+    overwrite: 'rename' | 'overwrite' | 'skip',
+    waitComplete: boolean,
+    timeout: number,
+    clickTimeout: number,
+    outputVariable: string
+  ): Promise<void> {
+    if (!selector) throw new Error('下载文件(click 模式)未配置 selector')
+    // fileName 缺省时沿用服务端/URL 建议名，需在 will-download 回调内按 item.getFilename() 计算
+    const preResolved = fileName
+      ? this.resolveSafeDownloadPath(saveDirRaw, fileName, overwrite)
+      : null
+    if (preResolved?.skipped) {
+      this.recordDownloadResult(outputVariable, preResolved.target)
+      this.emitNodeProgress(node.id, 100, '跳过已存在文件')
+      return
+    }
+    this.ensureWillDownloadListener()
+
+    let pending!: PendingDownload
+    const promise = new Promise<string>((resolvePromise, rejectPromise) => {
+      pending = {
+        nodeId: node.id,
+        target: preResolved?.target || '',
+        saveDirRaw,
+        overwrite,
+        useSuggestedName: !fileName,
+        skipped: false,
+        waitComplete,
+        timeoutMs: timeout * 1000,
+        startTimer: setTimeout(() => {
+          this.removePendingDownload(pending)
+          rejectPromise(new Error(`等待下载触发超时（${clickTimeout} 秒，选择器: ${selector}）`))
+        }, (clickTimeout + 5) * 1000),
+        completeTimer: null,
+        resolve: resolvePromise,
+        reject: rejectPromise
+      }
+      this.pendingDownloads.push(pending)
+    })
+    // 提前消费 reject，避免 click 抛错时触发 unhandledRejection
+    promise.catch(() => {})
+
+    this.emitNodeProgress(node.id, 0, '等待触发下载')
+    try {
+      await this.clickDownloadTrigger(selector, clickTimeout * 1000)
+      const finalPath = await promise
+      this.recordDownloadResult(outputVariable, finalPath)
+      this.emitNodeProgress(node.id, 100, pending.skipped ? '跳过已存在文件' : '下载完成')
+      console.log(`点击下载完成: ${finalPath}`)
+    } catch (error: any) {
+      this.removePendingDownload(pending)
+      pending.reject(error instanceof Error ? error : new Error(String(error)))
+      throw error
+    }
+  }
+
+  private async clickDownloadTrigger(selector: string, timeoutMs: number): Promise<void> {
+    const wc = this.webContents
+    if (!wc) throw new Error('浏览器未启动')
+    const safeSelector = JSON.stringify(selector)
+    const deadline = Date.now() + timeoutMs
+    while (true) {
+      if (!this.isRunning || this.stoppedManually) throw new TaskStoppedError('任务已被人工停止')
+      const exists = await wc.executeJavaScript(`!!document.querySelector(${safeSelector})`)
+      if (exists) break
+      if (Date.now() >= deadline) {
+        throw new Error(`等待下载触发元素超时（${Math.round(timeoutMs / 1000)} 秒）: ${selector}`)
+      }
+      await new Promise(r => setTimeout(r, 100))
+    }
+    await wc.executeJavaScript(`
+      (function () {
+        const el = document.querySelector(${safeSelector});
+        if (!el) throw new Error('下载触发元素已消失: ' + ${safeSelector});
+        el.click();
+        return true;
+      })()
+    `)
   }
 
   async executeVideoDownloadNode(node: FlowNode) {
@@ -647,12 +1323,17 @@ export class AutomationController {
     const { type, properties } = node
     
     // 只有需要浏览器的节点才检查 webContents
-    const needsBrowser = ['browser', 'click', 'extract', 'keyboard', 'mouse', 'scroll', 'screenshot', 'input', 'captcha'].includes(type)
-    if (needsBrowser && !this.webContents) {
+    if (this.nodeNeedsBrowser(node) && !this.webContents) {
       throw new Error('浏览器未启动')
     }
     
-    switch (type) {
+    switch (type as string) {
+      case 'collect-images':
+        await this.executeCollectImagesNode(node)
+        break
+      case 'download-file':
+        await this.executeDownloadFileNode(node)
+        break
       case 'start':
       case 'end':
         // 控制节点，不需要执行具体操作
@@ -1503,8 +2184,8 @@ export class AutomationController {
                   return true;
                 }
                 if (attempt === 0) {
-                  // 第一次找不到，等待 2 秒后重试（页面可能还在加载）
-                  await new Promise(r => setTimeout(r, 2000));
+                  // 第一次找不到，短暂等待后重试（页面可能还在加载）
+                  await new Promise(r => setTimeout(r, 300));
                   continue;
                 }
                 throw new Error('未找到可点击的元素: ' + selector + '（当前页面: ' + location.href + '）\\n页面可见可点击元素:\\n' + collectDiag(doc));
@@ -1513,8 +2194,8 @@ export class AutomationController {
               // 滚动到元素位置
               element.scrollIntoView({ block: 'center' });
 
-              // 等一小段时间确保滚动完成
-              await new Promise(r => setTimeout(r, 300));
+              // 短暂让出事件循环即可，无需固定等待 300ms
+              await new Promise(r => setTimeout(r, 20));
 
               // 执行点击
               element.click();
@@ -1522,7 +2203,7 @@ export class AutomationController {
             } catch (err) {
               if (attempt === 0 && err.message && err.message.includes('未找到可点击')) {
                 // 找不到元素，等待后重试
-                await new Promise(r => setTimeout(r, 2000));
+                await new Promise(r => setTimeout(r, 300));
                 continue;
               }
               // 其他错误直接返回
@@ -1532,47 +2213,29 @@ export class AutomationController {
           return { __renderError: true, message: '重试后仍未找到可点击的元素' };
         })()
       `
-      const clickResult: any = await this.webContents.executeJavaScript(clickScript, true)
+      const webContents = this.webContents
+      const runClick = async () => {
+        const clickResult: any = await webContents.executeJavaScript(clickScript, true)
 
-      if (clickResult && clickResult.__renderError) {
-        throw new Error(clickResult.message)
+        if (clickResult && clickResult.__renderError) {
+          throw new Error(clickResult.message)
+        }
+
+        if (!clickResult) {
+          throw new Error('点击操作失败')
+        }
       }
 
-      if (!clickResult) {
-        throw new Error('点击操作失败')
-      }
-      
-      // 如果需要等待加载
+      // 如果需要等待加载：仅当点击确实触发了导航时才等待，未触发导航时快速返回
       if (waitAfterClick && clickTimeout) {
-        const webContents = this.webContents
-        await new Promise((resolve) => {
-          const timeoutId = setTimeout(() => {
-            console.warn('等待页面加载超时，继续执行');
-            resolve(void 0);
-          }, clickTimeout * 1000);
-          
-          // 监听页面加载完成或URL变化
-          const currentUrl = webContents.getURL()
-          const checkComplete = () => {
-            if (webContents) {
-              const newUrl = webContents.getURL()
-              if (newUrl !== currentUrl) {
-                clearTimeout(timeoutId);
-                resolve(void 0);
-              }
-            }
-          };
-          
-          if (webContents) {
-            webContents.once('did-finish-load', () => {
-              clearTimeout(timeoutId);
-              resolve(void 0);
-            });
-            
-            webContents.once('did-navigate', checkComplete);
-            webContents.once('did-navigate-in-page', checkComplete);
-          }
-        });
+        const rawClickTimeout = Number(clickTimeout)
+        const clickTimeoutMs =
+          Number.isFinite(rawClickTimeout) && rawClickTimeout > 0
+            ? Math.min(rawClickTimeout >= 500 ? rawClickTimeout : rawClickTimeout * 1000, 300000)
+            : 30000
+        await this.runWithNavigationWait(webContents, runClick, clickTimeoutMs, 300)
+      } else {
+        await runClick()
       }
     } catch (error: any) {
       const errorMessage = error instanceof Error ? error.message : '未知错误'
@@ -1614,37 +2277,38 @@ export class AutomationController {
             console.log(`导航到URL: ${url}`);
             
             // 使用 Electron webContents 导航
+            const webContents = this.webContents
+            // 监听一次加载失败，避免静默失败导致后续节点在错误页面执行
+            const onFail = (event: any, errorCode: number, errorDescription: string) => {
+              if (errorCode === -3) return // ABORTED，正常
+              console.error(`[did-fail-load] code=${errorCode} desc=${errorDescription} url=${event?.url}`);
+            };
+            webContents.on('did-fail-load', onFail)
             try {
-              // 监听一次加载失败，避免静默失败导致后续节点在错误页面执行
-              const onFail = (event: any, errorCode: number, errorDescription: string) => {
-                if (errorCode === -3) return // ABORTED，正常
-                console.error(`[did-fail-load] code=${errorCode} desc=${errorDescription} url=${event?.url}`);
-              };
-              this.webContents.on('did-fail-load', onFail);
-
-              await this.webContents.loadURL(url);
-              const currentUrl = this.webContents.getURL();
-              console.log(`导航返回，当前实际 URL: ${currentUrl}`);
-
-              // 等待页面加载完成
+              // loadURL 本身会在页面加载完成（did-finish-load）后 resolve，
+              // 之前在其后又额外等待一次 did-finish-load，事件早已触发只能等到超时（默认 30 秒）
+              const loadPromise = webContents.loadURL(url)
+              const timeoutMs = timeout ? timeout * 1000 : 30000
               if (waitForLoad) {
-                await new Promise((resolve) => {
-                  const timeoutId = setTimeout(() => {
-                    console.warn(`等待页面加载超时(${timeout ? timeout * 1000 : 30000}ms)，继续执行`);
-                    resolve(void 0);
-                  }, timeout ? timeout * 1000 : 30000);
-
-                  if (this.webContents) {
-                    this.webContents.once('did-finish-load', () => {
-                      clearTimeout(timeoutId);
-                      console.log('页面加载完成');
-                      resolve(void 0);
-                    });
-                  }
-                });
+                let timeoutId: NodeJS.Timeout | null = null
+                try {
+                  await Promise.race([
+                    loadPromise,
+                    new Promise<void>((resolve) => {
+                      timeoutId = setTimeout(() => {
+                        console.warn(`等待页面加载超时(${timeoutMs}ms)，继续执行`)
+                        resolve()
+                      }, timeoutMs)
+                    })
+                  ])
+                } finally {
+                  if (timeoutId) clearTimeout(timeoutId)
+                }
+              } else {
+                await loadPromise
               }
-
-              this.webContents.removeListener('did-fail-load', onFail as any);
+              const currentUrl = webContents.getURL();
+              console.log(`导航返回，当前实际 URL: ${currentUrl}`);
 
               // 校验：导航后 URL 与目标不一致，直接报错
               if (currentUrl && !currentUrl.startsWith(url.replace(/\/+$/, ''))) {
@@ -1653,66 +2317,68 @@ export class AutomationController {
             } catch (error) {
               console.error('导航失败:', error);
               throw error;
+            } finally {
+              try {
+                if (!webContents.isDestroyed()) {
+                  webContents.removeListener('did-fail-load', onFail as any)
+                }
+              } catch {}
             }
           }
           break;
-        case 'back':
+        case 'back': {
           console.log('返回上一页');
-          this.webContents.goBack();
+          const webContents = this.webContents
+          if (!webContents.canGoBack()) {
+            console.warn('没有可返回的历史页面，跳过');
+            break;
+          }
           if (waitForLoad) {
-            await new Promise((resolve) => {
-              const timeoutId = setTimeout(() => {
-                console.warn('等待页面加载超时，继续执行');
-                resolve(void 0);
-              }, timeout ? timeout * 1000 : 30000);
-              
-              if (this.webContents) {
-                this.webContents.once('did-finish-load', () => {
-                  clearTimeout(timeoutId);
-                  resolve(void 0);
-                });
-              }
-            });
+            await this.runWithNavigationWait(
+              webContents,
+              () => webContents.goBack(),
+              timeout ? timeout * 1000 : 30000,
+              300
+            )
+          } else {
+            webContents.goBack()
           }
           break;
-        case 'forward':
+        }
+        case 'forward': {
           console.log('前往下一页');
-          this.webContents.goForward();
+          const webContents = this.webContents
+          if (!webContents.canGoForward()) {
+            console.warn('没有可前进的历史页面，跳过');
+            break;
+          }
           if (waitForLoad) {
-            await new Promise((resolve) => {
-              const timeoutId = setTimeout(() => {
-                console.warn('等待页面加载超时，继续执行');
-                resolve(void 0);
-              }, timeout ? timeout * 1000 : 30000);
-              
-              if (this.webContents) {
-                this.webContents.once('did-finish-load', () => {
-                  clearTimeout(timeoutId);
-                  resolve(void 0);
-                });
-              }
-            });
+            await this.runWithNavigationWait(
+              webContents,
+              () => webContents.goForward(),
+              timeout ? timeout * 1000 : 30000,
+              300
+            )
+          } else {
+            webContents.goForward()
           }
           break;
-        case 'reload':
+        }
+        case 'reload': {
           console.log('刷新页面');
-          this.webContents.reload();
+          const webContents = this.webContents
           if (waitForLoad) {
-            await new Promise((resolve) => {
-              const timeoutId = setTimeout(() => {
-                console.warn('等待页面加载超时，继续执行');
-                resolve(void 0);
-              }, timeout ? timeout * 1000 : 30000);
-              
-              if (this.webContents) {
-                this.webContents.once('did-finish-load', () => {
-                  clearTimeout(timeoutId);
-                  resolve(void 0);
-                });
-              }
-            });
+            await this.runWithNavigationWait(
+              webContents,
+              () => webContents.reload(),
+              timeout ? timeout * 1000 : 30000,
+              300
+            )
+          } else {
+            webContents.reload()
           }
           break;
+        }
         case 'close':
           console.log('关闭页面');
           this.browserWindow.close();
@@ -2086,7 +2752,6 @@ export class AutomationController {
       modifiers = [], 
       text, 
       simulateTyping, 
-      typingDelay, 
       waitAfterInput, 
       waitTimeout,
       selector
@@ -2128,64 +2793,51 @@ export class AutomationController {
               })
             }
             
-            this.webContents.sendInputEvent(keyEvent)
-            this.webContents.sendInputEvent({ ...keyEvent, type: 'keyUp' })
+            const webContents = this.webContents
+            const sendKey = () => {
+              webContents.sendInputEvent(keyEvent)
+              webContents.sendInputEvent({ ...keyEvent, type: 'keyUp' })
+            }
 
-            // 特殊处理：如果是 Enter 键，等待页面变化
+            // 特殊处理：Enter 可能触发页面跳转，仅在实际发生导航时等待加载完成
             if (key.toLowerCase() === 'enter') {
-              await new Promise(resolve => {
-                const timeout = setTimeout(resolve, 5000)
-                if (this.webContents) {
-                  this.webContents.once('did-finish-load', () => {
-                    clearTimeout(timeout)
-                    resolve(void 0)
-                  })
-                }
-              })
+              await this.runWithNavigationWait(webContents, sendKey, 5000, 250)
+            } else {
+              sendKey()
             }
           }
           break
 
         case 'type':
           if (text) {
+            const safeSelector = JSON.stringify(selector || '')
+            const safeText = JSON.stringify(text)
             if (selector) {
-              // 如果有选择器，直接设置元素值
+              // 如果有选择器，直接设置元素值；逐字符事件同步派发，不再按 typingDelay 阻塞
               await this.webContents.executeJavaScript(`
                 (function() {
-                  const element = document.querySelector('${selector.replace(/'/g, "\\'")}')
-                  if (element) {
-                    ${simulateTyping ? `
-                      // 模拟逐字符输入
-                      const text = '${text.replace(/'/g, "\\'").replace(/\n/g, '\\n')}'
-                      element.value = ''
-                      let i = 0
-                      const typeChar = () => {
-                        if (i < text.length) {
-                          element.value += text[i]
-                          element.dispatchEvent(new Event('input', { bubbles: true }))
-                          i++
-                          setTimeout(typeChar, ${typingDelay || 100})
-                        }
-                      }
-                      typeChar()
-                    ` : `
-                      element.value = '${text.replace(/'/g, "\\'").replace(/\n/g, '\\n')}'
+                  const element = document.querySelector(${safeSelector})
+                  if (!element) return false
+                  element.focus()
+                  const text = ${safeText}
+                  element.value = ''
+                  ${simulateTyping ? `
+                    for (let i = 0; i < text.length; i++) {
+                      element.value += text[i]
                       element.dispatchEvent(new Event('input', { bubbles: true }))
-                      element.dispatchEvent(new Event('change', { bubbles: true }))
-                    `}
-                  }
+                    }
+                    element.dispatchEvent(new Event('change', { bubbles: true }))
+                  ` : `
+                    element.value = text
+                    element.dispatchEvent(new Event('input', { bubbles: true }))
+                    element.dispatchEvent(new Event('change', { bubbles: true }))
+                  `}
+                  return true
                 })()
               `)
             } else {
-              // 如果没有目标元素，使用 insertText
-              if (simulateTyping) {
-                for (const char of text) {
-                  this.webContents.insertText(char)
-                  await new Promise(resolve => setTimeout(resolve, typingDelay || 100))
-                }
-              } else {
-                this.webContents.insertText(text)
-              }
+              // 如果没有目标元素，一次性 insertText，避免逐字符等待造成卡顿
+              this.webContents.insertText(text)
             }
           }
           break
@@ -2623,12 +3275,20 @@ export class AutomationController {
       case 'elements':
         if (selector) {
           const elements = await this.webContents.executeJavaScript(`
-            Array.from(document.querySelectorAll('${selector.replace(/'/g, "\\'")}')).map((el, index) => ({
-              index,
-              tagName: el.tagName,
-              id: el.id,
-              className: el.className
-            }))
+            Array.from(document.querySelectorAll('${selector.replace(/'/g, "\\'")}')).map((el, index) => {
+              const raw = el.getAttribute('src') || el.getAttribute('href') || '';
+              let absolute = '';
+              try { if (raw) absolute = new URL(raw, location.href).href; } catch (e) {}
+              return {
+                index,
+                tagName: el.tagName,
+                id: el.id,
+                className: typeof el.className === 'string' ? el.className : '',
+                src: el.getAttribute('src') || '',
+                dataset: el.dataset ? { ...el.dataset } : {},
+                url: absolute
+              };
+            })
           `)
           for (let i = 0; i < elements.length; i++) {
             if (!this.isRunning) break
@@ -2892,7 +3552,6 @@ export class AutomationController {
       text,
       clearFirst,
       simulateTyping,
-      typingDelay,
       waitAfterInput,
       waitTimeout
     } = properties
@@ -3024,8 +3683,9 @@ export class AutomationController {
       // 把当前页面 URL 注入到 renderer 脚本中，让 "元素未找到" 错误带上页面上下文
       const pageUrlJson = JSON.stringify(this.webContents.getURL())
       if (simulateTyping) {
+        // 同步派发逐字符 input 事件，不再按 typingDelay 阻塞等待（避免长文本耗时数秒）
         await this.webContents.executeJavaScript(`
-          (async function() {
+          (function() {
             const sel = ${JSON.stringify(actualSelector)};
             const ifr = ${safeIframe};
             const pageUrl = ${pageUrlJson};
@@ -3036,20 +3696,18 @@ export class AutomationController {
             if (!element) throw new Error('元素未找到，当前页面: ' + pageUrl + ', 选择器: ' + sel);
             element.focus();
             const text = ${safeText};
-            const delay = ${typingDelay || 50};
             if (element.isContentEditable) {
               element.innerText = '';
               for (let i = 0; i < text.length; i++) {
                 element.innerText += text[i];
                 element.dispatchEvent(new Event('input', { bubbles: true }));
-                await new Promise(r => setTimeout(r, delay));
               }
+              element.dispatchEvent(new Event('change', { bubbles: true }));
             } else {
               element.value = '';
               for (let i = 0; i < text.length; i++) {
                 element.value += text[i];
                 element.dispatchEvent(new Event('input', { bubbles: true }));
-                await new Promise(r => setTimeout(r, delay));
               }
               element.dispatchEvent(new Event('change', { bubbles: true }));
             }
@@ -3118,10 +3776,42 @@ export class AutomationController {
     }
   }
 
+  /**
+   * 等待滚动动画稳定：主进程短轮询页面滚动位置，连续两次不变即返回，超时兜底。
+   * 替代原先固定 sleep(1000)，普通瞬间滚动约 50~100ms 即可继续。
+   * 放在主进程轮询而不是依赖页面 requestAnimationFrame，避免窗口隐藏时被节流卡住。
+   */
+  private async waitForScrollToSettle(timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + Math.max(100, timeoutMs)
+    let lastX: number | null = null
+    let lastY: number | null = null
+    let stable = 0
+    while (Date.now() < deadline) {
+      if (!this.webContents || this.webContents.isDestroyed()) return
+      let pos: { x: number; y: number } | null = null
+      try {
+        pos = await this.webContents.executeJavaScript('({ x: window.scrollX, y: window.scrollY })')
+      } catch {
+        return
+      }
+      if (pos && pos.x === lastX && pos.y === lastY) {
+        stable++
+        if (stable >= 2) return
+      } else {
+        stable = 0
+        lastX = pos ? pos.x : null
+        lastY = pos ? pos.y : null
+      }
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  }
+
   private async executeScrollNode(properties: NodeProperties) {
     if (!this.webContents) return
 
-    const { actionType, selector, selectorType, x, y, smooth, waitForScroll } = properties
+    const { actionType, selector, selectorType, x, y, smooth, waitForScroll, timeout } = properties
+    const timeoutMs = Number(timeout) > 0 ? Math.min(Number(timeout) * 1000, 60000) : 5000
+    const behavior = smooth ? 'smooth' : 'auto'
 
     try {
       switch (actionType) {
@@ -3131,16 +3821,15 @@ export class AutomationController {
             let actualSelector = selector
             const currentSelectorType = selectorType || 'css'
 
-            // 根据选择器类型构建CSS选择器
             switch (currentSelectorType) {
               case 'id':
-                actualSelector = `#${selector}` // 始终添加#前缀
+                actualSelector = `#${selector}`
                 break
               case 'class':
-                actualSelector = `.${selector}` // 始终添加.前缀
+                actualSelector = `.${selector}`
                 break
               case 'name':
-                actualSelector = `[name="${selector}"]` // 始终使用属性选择器格式
+                actualSelector = `[name="${selector}"]`
                 break
               case 'xpath':
                 // XPath 选择器保持不变
@@ -3151,71 +3840,62 @@ export class AutomationController {
             }
 
             console.log(`滚动到元素: 选择器类型=${currentSelectorType}, 原始选择器=${selector}, 实际选择器=${actualSelector}`)
-            
-            // 执行滚动
+
             await this.webContents.executeJavaScript(`
-              const element = document.querySelector('${actualSelector.replace(/'/g, "\\'")}')
-              if (element) {
-                element.scrollIntoView({ behavior: '${smooth ? 'smooth' : 'auto'}' })
-                return true
-              }
-              return false
+              (function() {
+                const element = document.querySelector(${JSON.stringify(actualSelector)})
+                if (element) {
+                  element.scrollIntoView({ behavior: '${behavior}', block: 'center' })
+                  return true
+                }
+                return false
+              })()
             `)
 
-            // 如果需要等待滚动完成
             if (waitForScroll) {
-              await new Promise(resolve => setTimeout(resolve, 1000)) // 给予滚动动画完成的时间
+              await this.waitForScrollToSettle(timeoutMs)
             }
           }
           break
 
         case 'scrollToPosition':
           if (typeof x === 'number' && typeof y === 'number') {
-            // 执行滚动
             await this.webContents.executeJavaScript(`
               window.scrollTo({
                 left: ${x},
                 top: ${y},
-                behavior: '${smooth ? 'smooth' : 'auto'}'
+                behavior: '${behavior}'
               })
             `)
-
-            // 如果需要等待滚动完成
             if (waitForScroll) {
-              await new Promise(resolve => setTimeout(resolve, 1000)) // 给予滚动动画完成的时间
+              await this.waitForScrollToSettle(timeoutMs)
             }
           }
           break
 
         case 'scrollToTop':
-          // 滚动到顶部
           await this.webContents.executeJavaScript(`
             window.scrollTo({
               left: 0,
               top: 0,
-              behavior: '${smooth ? 'smooth' : 'auto'}'
+              behavior: '${behavior}'
             })
           `)
-
-          // 如果需要等待滚动完成
           if (waitForScroll) {
-            await new Promise(resolve => setTimeout(resolve, 1000))
+            await this.waitForScrollToSettle(timeoutMs)
           }
           break
 
         case 'scrollToBottom':
-          // 滚动到底部
           await this.webContents.executeJavaScript(`
             window.scrollTo({
               left: 0,
               top: document.documentElement.scrollHeight,
-              behavior: '${smooth ? 'smooth' : 'auto'}'
+              behavior: '${behavior}'
             })
           `)
-
-          // 如果需要等待滚动完成
           if (waitForScroll) {
-            await new Promise(resolve => setTimeout(resolve, 1000))
+            await this.waitForScrollToSettle(timeoutMs)
           }
           break
       }

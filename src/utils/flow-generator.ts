@@ -114,6 +114,22 @@ const NODE_TYPE_ALIASES: Record<string, FlowNode['type']> = {
   语音: 'voice',
   语音合成: 'voice',
   朗读: 'voice',
+  'collect-images': 'collect-images',
+  collectimages: 'collect-images',
+  'collect-image-urls': 'collect-images',
+  'get-image-urls': 'collect-images',
+  'get-similar-elements': 'collect-images',
+  获取图片地址: 'collect-images',
+  获取图片链接: 'collect-images',
+  获取相似元素列表: 'collect-images',
+  提取图片地址: 'collect-images',
+  'download-file': 'download-file',
+  downloadfile: 'download-file',
+  'http-download': 'download-file',
+  'download-url': 'download-file',
+  下载文件: 'download-file',
+  http下载: 'download-file',
+  url下载: 'download-file',
   'video-download': 'video-download',
   videodownload: 'video-download',
   'download-video': 'video-download',
@@ -571,7 +587,7 @@ export class FlowGenerator {
         params.simulateTyping = !/不模拟|瞬间输入|直接填充/.test(description)
         params.typingDelay =
           this.extractLabeledNumber(description, ['输入延迟', '打字延迟', '延迟', 'typingDelay']) ??
-          100
+          10
         params.waitAfterInput = /输入后等待|waitAfterInput/i.test(description)
         params.waitTimeout =
           this.extractSeconds(description, ['输入后等待时间', '等待时间', '超时']) ?? 5
@@ -704,7 +720,7 @@ export class FlowGenerator {
         params.simulateTyping = !/不模拟|直接输入/.test(description)
         params.typingDelay =
           this.extractLabeledNumber(description, ['输入延迟', '打字延迟', '延迟', 'typingDelay']) ??
-          100
+          10
         params.waitAfterInput = /输入后等待|等待输入完成|waitAfterInput/i.test(description)
         const waitMs = this.extractLabeled(description, ['输入后等待时间', '等待时间', 'waitTimeout'])
         params.waitTimeout = waitMs
@@ -769,7 +785,7 @@ export class FlowGenerator {
             (/双击/.test(description) ? 2 : 1)
         }
         params.delay =
-          this.extractLabeledNumber(description, ['执行前等待', '延迟', 'delay']) ?? 100
+          this.extractLabeledNumber(description, ['执行前等待', '延迟', 'delay']) ?? 0
         break
       }
 
@@ -786,7 +802,7 @@ export class FlowGenerator {
         params.selector = this.extractSelector(description) || ''
         params.x = this.extractCoordinate(description, 'x') ?? 0
         params.y = this.extractCoordinate(description, 'y') ?? 0
-        params.smooth = !/不平滑|瞬间滚动/.test(description)
+        params.smooth = /平滑|smooth/i.test(description) && !/不平滑|瞬间滚动/.test(description)
         params.waitForScroll = !/不等待滚动/.test(description)
         params.timeout =
           this.extractSeconds(description, ['超时时间', '等待时间', '超时']) ??
@@ -1059,6 +1075,71 @@ export class FlowGenerator {
         break
       }
 
+      case 'collect-images': {
+        params.selector =
+          this.extractSelector(description) ||
+          this.extractLabeled(description, ['元素选择器', '图片选择器', '相似元素选择器', 'selector']) ||
+          ''
+        const attr = (
+          this.extractLabeled(description, ['提取属性', '图片属性', 'attr']) || ''
+        ).toLowerCase()
+        params.attr = ['auto', 'src', 'data-src', 'background-image'].includes(attr) ? attr : 'auto'
+        params.baseUrl =
+          this.extractLabeled(description, ['基准URL', '基准地址', 'baseUrl']) || ''
+        params.dedupe = !/不去重|保留重复|no\s*dedupe/i.test(description)
+        params.outputVariable =
+          this.extractLabeled(description, ['输出变量名', '输出变量', 'outputVariable']) ||
+          'imageUrls'
+        params.timeout =
+          this.extractSeconds(description, ['超时时间', '超时']) ??
+          this.extractSeconds(description) ??
+          30
+        break
+      }
+
+      case 'download-file': {
+        params.downloadMode =
+          /点击|click/i.test(description) && !/url\s*下载|链接\s*下载/i.test(description)
+            ? 'click'
+            : 'url'
+        params.url =
+          this.extractUrl(description) ||
+          this.extractLabeled(description, ['下载地址', '文件链接', '下载链接', 'url']) ||
+          ''
+        params.selector = this.extractSelector(description) || ''
+        params.saveDir =
+          this.extractLabeled(description, [
+            '保存目录',
+            '保存文件夹',
+            '下载目录',
+            '保存到',
+            'saveDir',
+          ]) ||
+          this.extractPath(description) ||
+          ''
+        params.fileName = this.extractLabeled(description, ['文件名', 'fileName']) || ''
+        const overwrite = (
+          this.extractLabeled(description, ['同名处理', '覆盖策略', 'overwrite']) || ''
+        ).toLowerCase()
+        params.overwrite = ['rename', 'overwrite', 'skip'].includes(overwrite)
+          ? overwrite
+          : /覆盖|overwrite/i.test(description)
+            ? 'overwrite'
+            : /跳过|skip/i.test(description)
+              ? 'skip'
+              : 'rename'
+        params.waitComplete = !/不等待完成|无需等待完成|后台下载/.test(description)
+        params.timeout =
+          this.extractSeconds(description, ['下载超时', '超时时间', '超时']) ?? 300
+        params.clickTimeout =
+          this.extractSeconds(description, ['点击超时', '点击等待超时', '点击等待时间']) ?? 30
+        params.reuseSession = !/不复用|新会话|独立会话/.test(description)
+        params.outputVariable =
+          this.extractLabeled(description, ['输出变量名', '输出变量', 'outputVariable']) ||
+          'downloadPath'
+        break
+      }
+
       case 'video-download': {
         params.url =
           this.extractUrl(description) ||
@@ -1289,7 +1370,7 @@ export class FlowGenerator {
       'clickSelector', 'iframeSelector', 'captchaSelector', 'inputSelector',
       'variableName', 'outputVariable', 'resultVariable', 'fileName', 'filePath',
       'savePath', 'path', 'outputFile', 'imagePath', 'outputDir', 'outputPath',
-      'inputPath', 'host', 'user', 'pass', 'to', 'from', 'subject', 'cookie',
+      'inputPath', 'saveDir', 'baseUrl', 'host', 'user', 'pass', 'to', 'from', 'subject', 'cookie',
       'voice', 'key', 'apiKey', 'secretKey', 'apiUrl', 'title',
       'encoding', 'sheetName', 'delimiter'
     ])
@@ -1473,7 +1554,7 @@ export class FlowGenerator {
           text: params.text || '',
           clearFirst: params.clearFirst !== false,
           simulateTyping: params.simulateTyping !== false,
-          typingDelay: params.typingDelay ?? 100,
+          typingDelay: params.typingDelay ?? 10,
           waitAfterInput: params.waitAfterInput === true,
           waitTimeout: params.waitTimeout ?? 5,
         }
@@ -1528,7 +1609,7 @@ export class FlowGenerator {
           selectorType: params.selectorType || 'css',
           x: params.x ?? 0,
           y: params.y ?? 0,
-          smooth: params.smooth !== false,
+          smooth: params.smooth === true,
           waitForScroll: params.waitForScroll !== false,
           timeout: params.timeout ?? 30,
         }
@@ -1540,7 +1621,7 @@ export class FlowGenerator {
           modifiers: Array.isArray(params.modifiers) ? params.modifiers : [],
           text: params.text || '',
           simulateTyping: params.simulateTyping !== false,
-          typingDelay: params.typingDelay ?? 100,
+          typingDelay: params.typingDelay ?? 10,
           waitAfterInput: params.waitAfterInput === true,
           waitTimeout: params.waitTimeout ?? 1000,
           selector: params.selector || '',
@@ -1559,7 +1640,7 @@ export class FlowGenerator {
           modifiers: Array.isArray(params.modifiers) ? params.modifiers : [],
           scrollDirection: params.scrollDirection || 'down',
           scrollAmount: params.scrollAmount ?? 3,
-          delay: params.delay ?? 100,
+          delay: params.delay ?? 0,
         }
 
       case 'mouse':
@@ -1660,6 +1741,35 @@ export class FlowGenerator {
           volume: params.volume ?? 0.8,
           outputFile: params.outputFile || '',
           playImmediately: params.playImmediately !== false,
+        }
+      }
+
+      case 'collect-images': {
+        const attr = String(params.attr || 'auto').toLowerCase()
+        return {
+          selector: params.selector || '',
+          attr: ['auto', 'src', 'data-src', 'background-image'].includes(attr) ? attr : 'auto',
+          baseUrl: params.baseUrl || '',
+          dedupe: params.dedupe !== false,
+          outputVariable: params.outputVariable || 'imageUrls',
+          timeout: params.timeout ?? 30,
+        }
+      }
+
+      case 'download-file': {
+        const overwrite = String(params.overwrite || 'rename').toLowerCase()
+        return {
+          downloadMode: params.downloadMode === 'click' ? 'click' : 'url',
+          url: params.url || '',
+          selector: params.selector || '',
+          saveDir: params.saveDir || '',
+          fileName: params.fileName || '',
+          overwrite: ['rename', 'overwrite', 'skip'].includes(overwrite) ? overwrite : 'rename',
+          waitComplete: params.waitComplete !== false,
+          timeout: params.timeout ?? 300,
+          clickTimeout: params.clickTimeout ?? 30,
+          reuseSession: params.reuseSession !== false,
+          outputVariable: params.outputVariable || 'downloadPath',
         }
       }
 

@@ -354,7 +354,7 @@
     right: 0;
     bottom: 0;
     background-color: rgba(0, 0, 0, 0.05);
-    z-index: 10;
+    z-index: var(--z-sticky);
   }
 
   /* 自定义菜单样式 */

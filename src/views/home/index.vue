@@ -1,9 +1,9 @@
 <template>
   <div class="home-container">
-    <div class="home-head">
+    <div class="page-header">
       <div>
-        <div class="home-title">控制台</div>
-        <div class="home-subtitle">一眼掌握流程与任务状态</div>
+        <div class="page-header__title">控制台</div>
+        <div class="page-header__subtitle">一眼掌握流程与任务状态</div>
       </div>
       <div class="home-head-actions">
         <el-button type="primary" @click="router.push('/designer')">新建流程</el-button>
@@ -17,7 +17,7 @@
         <el-card
           v-for="stat in statistics"
           :key="stat.title"
-          class="stat-card"
+          class="stat-card surface-card"
           :class="stat.bgColor"
           shadow="hover"
         >
@@ -40,7 +40,7 @@
         <el-card
           v-for="action in quickActions"
           :key="action.title"
-          class="action-card"
+          class="action-card surface-card"
           shadow="hover"
         >
           <div class="flex items-center p-4 cursor-pointer" @click="router.push(action.path)">
@@ -145,24 +145,6 @@
     @apply w-full;
   }
 
-  .home-head {
-    @apply flex items-end justify-between;
-    margin-bottom: 14px;
-  }
-
-  .home-title {
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: 0.2px;
-    color: var(--text-color);
-  }
-
-  .home-subtitle {
-    margin-top: 4px;
-    font-size: 12px;
-    color: var(--text-color-secondary);
-  }
-
   .home-head-actions {
     @apply flex items-center gap-2;
   }
@@ -173,9 +155,6 @@
 
   .stat-card {
     @apply transition-all duration-300;
-    border-radius: var(--border-radius);
-    border: 1px solid var(--border-color-light);
-    background: var(--surface-color);
     backdrop-filter: blur(12px);
   }
 
@@ -186,6 +165,9 @@
 
   .stat-title {
     color: var(--text-color-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .stat-value {
@@ -198,9 +180,6 @@
 
   .action-card {
     @apply transition-all duration-300;
-    border-radius: var(--border-radius);
-    border: 1px solid var(--border-color-light);
-    background: var(--surface-color);
     backdrop-filter: blur(12px);
   }
 
@@ -211,10 +190,5 @@
 
   .action-card :deep(.el-card__body) {
     @apply p-0;
-  }
-
-  /* 暗色模式适配 */
-  :deep(.el-card) {
-    @apply dark:bg-gray-800 dark:border-gray-700;
   }
 </style>

@@ -1,5 +1,5 @@
 <template>
-  <div class="tasks-wrapper">
+  <div class="tasks-wrapper surface-card">
     <!-- 搜索和操作栏 -->
     <div class="action-bar">
       <el-input
@@ -28,7 +28,7 @@
           <el-icon><VideoPause /></el-icon>
           批量停止
         </el-button>
-        <el-button type="danger" :disabled="!selectedTasks.length" @click="handleBatchDelete">
+        <el-button type="danger" plain :disabled="!selectedTasks.length" @click="handleBatchDelete">
           <el-icon><Delete /></el-icon>
           批量删除
         </el-button>
@@ -46,29 +46,39 @@
         @selection-change="handleSelectionChange"
       >
         <el-table-column type="selection" width="55" />
-        <el-table-column prop="name" label="任务名称" width="180" />
-        <el-table-column prop="status" label="状态" width="100">
+        <el-table-column prop="name" label="任务名称" min-width="140" />
+        <el-table-column prop="status" label="状态" width="90">
           <template #default="scope">
             <el-tag :type="getStatusType(scope.row.status)" effect="dark">
               {{ getStatusText(scope.row.status) }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="createTime" label="创建时间" width="180">
+        <el-table-column prop="createTime" label="创建时间" min-width="130">
           <template #default="scope">
             {{ new Date(scope.row.createTime).toLocaleString() }}
           </template>
         </el-table-column>
-        <el-table-column prop="lastRunTime" label="上次运行时间" width="180">
+        <el-table-column
+          v-if="!compactTableColumns"
+          prop="lastRunTime"
+          label="上次运行时间"
+          min-width="130"
+        >
           <template #default="scope">
             {{
               scope.row.lastRunTime ? new Date(scope.row.lastRunTime).toLocaleString() : '从未运行'
             }}
           </template>
         </el-table-column>
-        <el-table-column prop="executionCount" label="执行次数" width="100" />
+        <el-table-column prop="executionCount" label="执行次数" width="84" />
 
-        <el-table-column prop="nextRunTime" label="下次执行时间" width="180">
+        <el-table-column
+          v-if="!compactTableColumns"
+          prop="nextRunTime"
+          label="下次执行时间"
+          min-width="130"
+        >
           <template #default="scope">
             {{
               scope.row.scheduleConfig?.nextRunTime
@@ -78,7 +88,7 @@
           </template>
         </el-table-column>
 
-        <el-table-column fixed="right" label="操作" width="300">
+        <el-table-column label="操作" width="200">
           <template #default="scope">
             <div class="operation-buttons">
               <el-button
@@ -102,6 +112,11 @@
             </div>
           </template>
         </el-table-column>
+        <template #empty>
+          <div class="flex items-center justify-center w-full py-8">
+            <el-empty description="暂无任务" />
+          </div>
+        </template>
       </el-table>
 
       <!-- 分页区域 - 固定在底部 -->
@@ -131,7 +146,7 @@
 </template>
 
 <script setup lang="ts">
-  import { ref, computed, onMounted } from 'vue'
+  import { ref, computed, onMounted, onUnmounted } from 'vue'
   import { ElMessageBox, ElMessage } from 'element-plus'
   import { useRouter } from 'vue-router'
   import { Search, RefreshRight, VideoPlay, VideoPause } from '@element-plus/icons-vue'
@@ -153,6 +168,13 @@
   }
 
   const router = useRouter()
+
+  // <1200px 移除两个次要时间列，由 el-table 同步重建 colgroup
+  const compactMediaQuery = window.matchMedia('(max-width: 1199px)')
+  const compactTableColumns = ref(compactMediaQuery.matches)
+  const handleCompactChange = (event: MediaQueryListEvent) => {
+    compactTableColumns.value = event.matches
+  }
 
   // 搜索
   const searchQuery = ref('')
@@ -605,7 +627,12 @@
 
   // 组件挂载时加载任务
   onMounted(() => {
+    compactMediaQuery.addEventListener('change', handleCompactChange)
     loadTasksFromDatabase()
+  })
+
+  onUnmounted(() => {
+    compactMediaQuery.removeEventListener('change', handleCompactChange)
   })
 </script>
 
@@ -614,7 +641,7 @@
   .tasks-wrapper {
     display: flex;
     flex-direction: column;
-    background-color: white;
+    background-color: var(--surface-color);
     height: 100%; /* 占满主内容区域高度 */
     width: 100%;
     padding: 1.5rem; /* 等同于 p-6 */
@@ -623,16 +650,12 @@
     position: relative; /* 改为相对定位 */
   }
 
-  .dark .tasks-wrapper {
-    background-color: #111827; /* dark:bg-gray-900 */
-  }
-
   /* 操作栏固定高度 */
   .action-bar {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 1.5rem; /* 等同于 mb-6 */
+    margin-bottom: 16px;
     flex-shrink: 0; /* 确保高度不会被压缩 */
   }
 
@@ -648,6 +671,15 @@
     flex-direction: row;
     flex-wrap: nowrap;
     white-space: nowrap;
+  }
+
+  :deep(.operation-buttons .el-button + .el-button) {
+    margin-left: 4px;
+  }
+
+  :deep(.operation-buttons .el-button--small) {
+    padding-left: 6px;
+    padding-right: 6px;
   }
 
   /* 表格和分页的包装容器 - 占据所有剩余空间 */
@@ -670,6 +702,7 @@
   /* 表格体可在内容超出时滚动 */
   :deep(.el-table__body-wrapper) {
     overflow-y: auto;
+    overflow-x: auto;
   }
 
   /* 表头固定 */
@@ -681,8 +714,8 @@
   .pagination-footer {
     flex-shrink: 0; /* 确保高度不会被压缩 */
     padding: 0.75rem 1rem;
-    background-color: white;
-    border-top: 1px solid #ebeef5;
+    background-color: var(--surface-color);
+    border-top: 1px solid var(--border-color-light);
     display: flex;
     justify-content: flex-end;
     align-items: center;
@@ -690,19 +723,9 @@
     margin-top: 0.5rem; /* 轻微间距 */
   }
 
-  .dark .pagination-footer {
-    background-color: #111827; /* dark:bg-gray-800 */
-    border-top: 1px solid #374151; /* dark:border-gray-700 */
-  }
-
   /* 确保表头不换行 */
   :deep(.el-table__header-wrapper th) {
     word-break: keep-all;
     white-space: nowrap;
-  }
-
-  /* 深色模式下的表格单元格文本颜色 */
-  :deep(.dark .el-table .cell) {
-    @apply text-gray-300;
   }
 </style>

@@ -1,11 +1,13 @@
 <template>
   <div class="license-manager">
-    <div class="header">
-      <h1>许可证管理</h1>
-      <p class="subtitle">管理您的软件许可证和订阅</p>
+    <div class="page-header">
+      <div>
+        <div class="page-header__title">许可证管理</div>
+        <div class="page-header__subtitle">管理您的软件许可证和订阅</div>
+      </div>
     </div>
 
-    <el-card class="account-card" shadow="hover" style="margin-bottom: 20px">
+    <el-card class="surface-card account-card" shadow="hover" style="margin-bottom: 20px">
       <template #header>
         <div class="card-header">
           <el-icon><User /></el-icon>
@@ -78,7 +80,7 @@
     </el-dialog>
 
     <!-- 当前许可证状态 -->
-    <el-card class="status-card" shadow="hover">
+    <el-card class="surface-card status-card" shadow="hover">
       <template #header>
         <div class="card-header">
           <el-icon><Key /></el-icon>
@@ -124,7 +126,7 @@
     </el-card>
 
     <!-- 许可证激活 -->
-    <el-card class="activation-card" shadow="hover">
+    <el-card class="surface-card activation-card" shadow="hover">
       <template #header>
         <div class="card-header">
           <el-icon><Unlock /></el-icon>
@@ -162,7 +164,7 @@
     </el-card>
 
     <!-- 版本对比 -->
-    <el-card class="comparison-card" shadow="hover">
+    <el-card class="surface-card comparison-card" shadow="hover">
       <template #header>
         <div class="card-header">
           <el-icon><Grid /></el-icon>
@@ -199,7 +201,7 @@
     </el-card>
 
     <!-- 购买选项 -->
-    <el-card class="purchase-card" shadow="hover">
+    <el-card class="surface-card purchase-card" shadow="hover">
       <template #header>
         <div class="card-header">
           <el-icon><ShoppingCart /></el-icon>
@@ -454,31 +456,6 @@
     color: var(--text-color);
   }
 
-  .header {
-    text-align: center;
-    margin-bottom: 2rem;
-  }
-
-  .header h1 {
-    font-size: 2rem;
-    font-weight: bold;
-    color: var(--text-color);
-    margin-bottom: 0.5rem;
-  }
-
-  .subtitle {
-    color: var(--text-color-secondary);
-    font-size: 1.1rem;
-  }
-
-  :deep(.el-card) {
-    border-radius: var(--border-radius);
-    border: 1px solid var(--border-color-light);
-    background: var(--surface-color);
-    backdrop-filter: blur(12px);
-    box-shadow: var(--shadow-tight);
-  }
-
   :deep(.el-card__header) {
     border-bottom-color: var(--border-color-light);
   }
@@ -508,12 +485,12 @@
 
   .status-item .label {
     font-weight: 500;
-    color: #606266;
+    color: var(--text-color-secondary);
   }
 
   .status-item .value {
     font-weight: 600;
-    color: #303133;
+    color: var(--text-color);
   }
 
   .activation-card {
@@ -550,43 +527,44 @@
   }
 
   .option-card {
-    border: 2px solid #e4e7ed;
-    border-radius: 8px;
+    border: 2px solid var(--border-color);
+    border-radius: var(--border-radius);
+    background: var(--surface-muted);
     padding: 2rem;
     text-align: center;
     transition: all 0.3s ease;
   }
 
   .option-card:hover {
-    border-color: #409eff;
-    box-shadow: 0 4px 12px rgba(64, 158, 255, 0.15);
+    border-color: var(--el-color-primary);
+    box-shadow: var(--shadow-soft);
   }
 
   .option-card.professional {
-    border-color: #409eff;
+    border-color: var(--el-color-primary);
   }
 
   .option-card.enterprise {
-    border-color: #67c23a;
+    border-color: var(--el-color-success);
   }
 
   .option-card h3 {
     font-size: 1.5rem;
     font-weight: bold;
     margin-bottom: 1rem;
-    color: #2c3e50;
+    color: var(--text-color);
   }
 
   .price {
     font-size: 2rem;
     font-weight: bold;
-    color: #409eff;
+    color: var(--el-color-primary);
     margin-bottom: 1.5rem;
   }
 
   .price span {
     font-size: 1rem;
-    color: #909399;
+    color: var(--text-color-secondary);
   }
 
   .features {
@@ -597,8 +575,8 @@
 
   .features li {
     padding: 0.5rem 0;
-    border-bottom: 1px solid #f0f0f0;
-    color: #606266;
+    border-bottom: 1px solid var(--border-color-light);
+    color: var(--text-color-secondary);
   }
 
   .features li:last-child {
@@ -608,37 +586,6 @@
   .actions {
     text-align: center;
     padding-top: 2rem;
-    border-top: 1px solid #e4e7ed;
-  }
-
-  /* 深色模式支持 */
-  .dark .header h1 {
-    color: #e5e7eb;
-  }
-
-  .dark .subtitle {
-    color: #9ca3af;
-  }
-
-  .dark .status-item .label {
-    color: #d1d5db;
-  }
-
-  .dark .status-item .value {
-    color: #f3f4f6;
-  }
-
-  .dark .option-card {
-    background-color: #374151;
-    border-color: #4b5563;
-  }
-
-  .dark .option-card h3 {
-    color: #f3f4f6;
-  }
-
-  .dark .features li {
-    color: #d1d5db;
-    border-bottom-color: #4b5563;
+    border-top: 1px solid var(--border-color);
   }
 </style>

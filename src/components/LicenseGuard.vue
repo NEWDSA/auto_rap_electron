@@ -150,12 +150,12 @@
     position: fixed;
     top: 20px;
     right: 20px;
-    background: #fff3cd;
-    border: 1px solid #ffeaa7;
+    background: var(--el-color-warning-light-9);
+    border: 1px solid var(--el-color-warning-light-8);
     border-radius: 8px;
     padding: 16px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
-    z-index: 1000;
+    box-shadow: var(--shadow-soft);
+    z-index: var(--z-message);
     max-width: 350px;
   }
 
@@ -168,7 +168,7 @@
   .warning-icon {
     width: 20px;
     height: 20px;
-    color: #f39c12;
+    color: var(--el-color-warning);
     flex-shrink: 0;
     margin-top: 2px;
   }
@@ -179,20 +179,20 @@
 
   .warning-title {
     font-weight: 600;
-    color: #8b4513;
+    color: var(--text-color);
     margin-bottom: 4px;
   }
 
   .warning-message {
     font-size: 14px;
-    color: #8b4513;
+    color: var(--text-color);
   }
 
   .warning-close {
     background: none;
     border: none;
     font-size: 20px;
-    color: #8b4513;
+    color: var(--text-color);
     cursor: pointer;
     padding: 0;
     width: 24px;
@@ -205,7 +205,7 @@
   }
 
   .warning-close:hover {
-    background: rgba(139, 69, 19, 0.1);
+    background: var(--el-fill-color-light);
   }
 
   /* 响应式设计 */

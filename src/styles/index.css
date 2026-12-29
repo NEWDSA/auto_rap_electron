@@ -9,45 +9,31 @@
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* 主题色变量 */
+/* 语义别名统一映射到 Element Plus 官方 CSS 变量 */
 :root {
-  --primary-color: #409eff;
-  --success-color: #67c23a;
-  --warning-color: #e6a23c;
-  --danger-color: #f56c6c;
-  --info-color: #909399;
-  
-  --background-color: #f4f6fb;
-  --surface-color: rgba(255, 255, 255, 0.82);
-  --surface-solid: #ffffff;
-  --surface-muted: rgba(255, 255, 255, 0.62);
-  --text-color: #0f172a;
-  --text-color-secondary: rgba(15, 23, 42, 0.62);
-  
-  --border-color: rgba(15, 23, 42, 0.12);
-  --border-color-light: rgba(15, 23, 42, 0.08);
+  --background-color: var(--el-bg-color-page);
+  --surface-color: var(--el-bg-color-overlay);
+  --surface-solid: var(--el-bg-color);
+  --surface-muted: var(--el-fill-color-light);
+  --text-color: var(--el-text-color-primary);
+  --text-color-secondary: var(--el-text-color-regular);
+  --border-color: var(--el-border-color);
+  --border-color-light: var(--el-border-color-lighter);
   --border-radius: 10px;
-  
-  --shadow-soft: 0 12px 40px rgba(15, 23, 42, 0.12);
-  --shadow-tight: 0 10px 22px rgba(15, 23, 42, 0.12);
-  
-  --grid-dot: radial-gradient(circle at 1px 1px, rgba(15, 23, 42, 0.12) 1px, transparent 0);
-}
+  --shadow-soft: var(--el-box-shadow-light);
+  --shadow-tight: var(--el-box-shadow);
+  --grid-dot: radial-gradient(circle at 1px 1px, var(--el-border-color) 1px, transparent 0);
 
-/* 暗色主题 */
-html.dark {
-  --background-color: #0b1020;
-  --surface-color: rgba(15, 23, 42, 0.66);
-  --surface-solid: #0f172a;
-  --surface-muted: rgba(15, 23, 42, 0.42);
-  --text-color: rgba(248, 250, 252, 0.92);
-  --text-color-secondary: rgba(248, 250, 252, 0.64);
-  --border-color: rgba(148, 163, 184, 0.18);
-  --border-color-light: rgba(148, 163, 184, 0.12);
-  --shadow-soft: 0 18px 55px rgba(0, 0, 0, 0.55);
-  --shadow-tight: 0 14px 28px rgba(0, 0, 0, 0.5);
-  --grid-dot: radial-gradient(circle at 1px 1px, rgba(148, 163, 184, 0.18) 1px, transparent 0);
-} 
+  /* 层级与消息偏移 */
+  --z-sticky: 10;
+  --z-header: 20;
+  --z-panel: 30;
+  --z-context-menu: 50;
+  --z-modal: 2000;
+  --z-watermark: 2500;
+  --z-message: 3000;
+  --el-message-offset: 72px;
+}
 
 html,
 body {
@@ -57,4 +43,77 @@ body {
 
 ::selection {
   background: rgba(64, 158, 255, 0.22);
+}
+
+/* 页面通用头部与卡片 */
+.page-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.page-header__title {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  color: var(--text-color);
+}
+
+.page-header__subtitle {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-color-secondary);
+}
+
+.surface-card {
+  border-radius: var(--border-radius);
+  border: 1px solid var(--border-color-light);
+  background: var(--surface-color);
+  box-shadow: var(--shadow-soft);
+}
+
+/* 按钮语义规范：仅中性按钮套统一表面色，保留 success/warning/danger 官方语义色 */
+.button-group
+  .el-button:not(.el-button--primary):not(.el-button--success):not(.el-button--warning):not(.el-button--danger):not(.el-button--info) {
+  background-color: var(--el-fill-color-light);
+  border-color: var(--el-border-color-light);
+  color: var(--el-text-color-regular);
+}
+
+.button-group
+  .el-button:not(.el-button--primary):not(.el-button--success):not(.el-button--warning):not(.el-button--danger):not(.el-button--info):hover {
+  background-color: var(--el-fill-color);
+}
+
+.button-group .el-button--danger.is-plain {
+  color: var(--el-color-danger);
+  background-color: var(--el-fill-color-light);
+  border-color: var(--el-color-danger);
+}
+
+.button-group .el-button--danger.is-plain:hover {
+  color: #ffffff;
+  background-color: var(--el-color-danger);
+  border-color: var(--el-color-danger);
+}
+
+/* 全局消息层级（Element Plus 2.5.0 内联 top 由组件控制，此处不改 top） */
+.el-message {
+  z-index: var(--z-message) !important;
+}
+
+/* LogicFlow 暗色变量映射，仅复用语义变量 */
+html.dark .lf-graph {
+  background: var(--surface-solid);
+}
+
+html.dark .lf-text-input {
+  background: var(--surface-solid);
+  border-color: var(--border-color);
+  color: var(--text-color);
+}
+
+html.dark .lf-node-select-decorate {
+  border-color: var(--border-color);
 }

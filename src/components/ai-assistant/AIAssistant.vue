@@ -621,7 +621,8 @@
     }
 
     .field-tip {
-      @apply text-xs text-gray-500 mt-1;
+      @apply text-xs mt-1;
+      color: var(--text-color-secondary);
     }
   }
 
@@ -633,7 +634,8 @@
     @apply p-4 border-b;
 
     h4 {
-      @apply text-sm text-gray-600 mb-2;
+      @apply text-sm mb-2;
+      color: var(--text-color-secondary);
     }
 
     .template-chips {
@@ -643,7 +645,7 @@
         @apply cursor-pointer;
 
         &:hover {
-          @apply bg-blue-50;
+          background: var(--el-fill-color-light);
         }
       }
     }
@@ -651,7 +653,7 @@
 
   .chat-history {
     @apply flex-1 overflow-y-auto p-4 space-y-4;
-    background: linear-gradient(to bottom, #f9fafb, #ffffff);
+    background: var(--surface-muted);
 
     .message {
       @apply flex;
@@ -660,7 +662,8 @@
         @apply justify-end;
 
         .message-content {
-          @apply bg-blue-500 text-white;
+          background: var(--el-color-primary);
+          color: var(--el-color-white);
         }
       }
 
@@ -668,7 +671,8 @@
         @apply justify-start;
 
         .message-content {
-          @apply bg-gray-100 text-gray-800;
+          background: var(--surface-muted);
+          color: var(--text-color);
         }
       }
 

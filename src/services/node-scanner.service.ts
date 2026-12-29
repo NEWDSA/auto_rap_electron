@@ -46,6 +46,8 @@ export class NodeScannerService {
       this.scanVideoConvertNode(),
       this.scanEmailNode(),
       this.scanLLMNode(),
+      this.scanCollectImagesNode(),
+      this.scanDownloadFileNode(),
     ]
   }
 
@@ -1514,6 +1516,135 @@ export class NodeScannerService {
           type: 'boolean',
           description: '是否同步更新最后提取数据，供导出节点 dataSource=extract 使用',
           defaultValue: true,
+        },
+      ],
+    }
+  }
+
+  /**
+   * 扫描获取图片地址节点（获取相似元素列表）
+   */
+  private scanCollectImagesNode(): NodeTypeInfo {
+    return {
+      type: 'collect-images',
+      name: '获取图片地址',
+      description: '从页面中获取匹配选择器的相似图片元素列表并提取图片地址，结果写入变量供下载文件等节点使用',
+      category: '浏览器控制',
+      parameters: [
+        {
+          name: 'selector',
+          type: 'string',
+          description: '图片元素 CSS 选择器（获取相似元素列表，必填）',
+          required: true,
+        },
+        {
+          name: 'attr',
+          type: 'select',
+          description: '图片地址提取属性：auto 自动识别 src / data-src / background-image',
+          options: ['auto', 'src', 'data-src', 'background-image'],
+          defaultValue: 'auto',
+        },
+        {
+          name: 'baseUrl',
+          type: 'string',
+          description: '相对地址补全基准 URL，留空默认使用当前页 URL',
+        },
+        {
+          name: 'dedupe',
+          type: 'boolean',
+          description: '是否对采集到的图片地址去重',
+          defaultValue: true,
+        },
+        {
+          name: 'outputVariable',
+          type: 'string',
+          description: '输出变量名，图片地址列表写入该变量（下载文件节点可通过 {{变量名}} 引用）',
+          defaultValue: 'imageUrls',
+        },
+        {
+          name: 'timeout',
+          type: 'number',
+          description: '等待元素出现的超时时间（秒）',
+          defaultValue: 30,
+        },
+      ],
+    }
+  }
+
+  /**
+   * 扫描下载文件节点
+   */
+  private scanDownloadFileNode(): NodeTypeInfo {
+    return {
+      type: 'download-file',
+      name: '下载文件',
+      description: '通过 URL 直接下载或点击页面元素触发浏览器下载，并保存到指定目录（支持同名处理与等待完成）',
+      category: '工具操作',
+      parameters: [
+        {
+          name: 'downloadMode',
+          type: 'select',
+          description: '下载方式：url 直接下载链接，click 点击元素触发浏览器下载',
+          options: ['url', 'click'],
+          defaultValue: 'url',
+        },
+        {
+          name: 'url',
+          type: 'string',
+          description: '下载地址（downloadMode 为 url 时必需，支持 {{变量名}} 引用上游图片地址）',
+        },
+        {
+          name: 'selector',
+          type: 'string',
+          description: '下载按钮/链接的 CSS 选择器（downloadMode 为 click 时必需）',
+        },
+        {
+          name: 'saveDir',
+          type: 'string',
+          description: '保存目录（必填）',
+          required: true,
+        },
+        {
+          name: 'fileName',
+          type: 'string',
+          description: '自定义文件名（可选，留空使用服务器返回的文件名）',
+        },
+        {
+          name: 'overwrite',
+          type: 'select',
+          description: '同名文件处理策略：rename 自动重命名，overwrite 覆盖，skip 跳过',
+          options: ['rename', 'overwrite', 'skip'],
+          defaultValue: 'rename',
+        },
+        {
+          name: 'waitComplete',
+          type: 'boolean',
+          description: '是否等待文件写入完成后再执行下一步',
+          defaultValue: true,
+        },
+        {
+          name: 'timeout',
+          type: 'number',
+          description: '下载超时时间（秒）',
+          defaultValue: 300,
+        },
+        {
+          name: 'clickTimeout',
+          type: 'number',
+          description: '点击元素等待下载触发的超时时间（秒，仅 click 模式）',
+          defaultValue: 30,
+        },
+        {
+          name: 'reuseSession',
+          type: 'boolean',
+          description: '是否复用当前浏览器会话 Cookie / 登录态',
+          defaultValue: true,
+        },
+        {
+          name: 'outputVariable',
+          type: 'string',
+          description: '输出变量名，下载完成后的本地文件路径写入该变量',
+          defaultValue: 'downloadPath',
         },
       ],
     }

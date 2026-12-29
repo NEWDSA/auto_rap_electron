@@ -72,7 +72,7 @@
     right: 0;
     bottom: 0;
     pointer-events: none;
-    z-index: 9999;
+    z-index: var(--z-watermark);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -81,10 +81,10 @@
   .watermark-content {
     font-size: 48px;
     font-weight: bold;
-    color: rgba(255, 0, 0, 0.3);
+    color: rgba(245, 108, 108, 0.34);
     transform: rotate(-45deg);
     user-select: none;
-    text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.1);
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
     white-space: nowrap;
   }
 

@@ -11,7 +11,7 @@
         </template>
 
         <div class="tab-content-container">
-          <div class="bg-white dark:bg-gray-800 p-6 rounded-lg">
+          <div class="surface-card p-6">
             <h2 class="text-lg font-medium mb-6">基本设置</h2>
 
             <el-form label-position="top">
@@ -63,7 +63,7 @@
         </template>
 
         <div class="tab-content-container">
-          <div class="bg-white dark:bg-gray-800 p-6 rounded-lg">
+          <div class="surface-card p-6">
             <h2 class="text-lg font-medium mb-6">高级设置</h2>
 
             <el-form label-position="top">
@@ -106,7 +106,7 @@
         </template>
 
         <div class="tab-content-container">
-          <div class="bg-white dark:bg-gray-800 p-6 rounded-lg">
+          <div class="surface-card p-6">
             <h2 class="text-lg font-medium mb-6">许可证管理</h2>
 
             <!-- 当前许可证状态 -->
@@ -376,7 +376,7 @@
         </template>
 
         <div class="tab-content-container">
-          <div class="bg-white dark:bg-gray-800 p-6 rounded-lg">
+          <div class="surface-card p-6">
             <h2 class="text-lg font-medium mb-6">数据管理</h2>
 
             <div class="space-y-6">
@@ -449,7 +449,7 @@
         </template>
 
         <div class="tab-content-container">
-          <div class="bg-white dark:bg-gray-800 p-6 rounded-lg">
+          <div class="surface-card p-6">
             <h2 class="text-lg font-medium mb-6">系统电源控制（Windows）</h2>
 
             <el-alert type="warning" show-icon class="mb-4" title="请谨慎操作">
@@ -459,7 +459,7 @@
             </el-alert>
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div class="border border-gray-200 dark:border-gray-700 rounded-lg p-4">
+              <div class="border rounded-lg p-4" style="border-color: var(--border-color-light); background: var(--surface-muted)">
                 <h3 class="font-medium mb-3">关机 / 重启</h3>
                 <div class="flex space-x-3">
                   <el-button type="danger" @click="confirmShutdown(false)">关机</el-button>
@@ -469,7 +469,7 @@
                 </div>
               </div>
 
-              <div class="border border-gray-200 dark:border-gray-700 rounded-lg p-4">
+              <div class="border rounded-lg p-4" style="border-color: var(--border-color-light); background: var(--surface-muted)">
                 <h3 class="font-medium mb-3">会话</h3>
                 <div class="flex space-x-3">
                   <el-button @click="lockScreen">锁屏</el-button>
@@ -803,30 +803,33 @@
   .settings-wrapper {
     display: flex;
     flex-direction: column;
-    background-color: #f3f4f6; /* 恢复灰色背景 bg-gray-100 */
+    background-color: var(--background-color);
     height: 100%;
     width: 100%;
     padding: 1.5rem;
     overflow: hidden;
-    position: relative;
     box-sizing: border-box;
-  }
-
-  .dark .settings-wrapper {
-    background-color: #111827; /* dark:bg-gray-900 */
   }
 
   /* Tab面板内容区域 */
   .tab-content-container {
     height: 100%;
+    padding-bottom: 0;
     overflow-y: auto;
-    padding-bottom: 80px; /* 给底部操作栏留出空间 */
+  }
+
+  /* 统一子内容卡片（含 SessionManager 根容器）到 .surface-card 规范 */
+  .tab-content-container :deep(> div) {
+    border-radius: var(--border-radius);
+    border: 1px solid var(--border-color-light);
+    background: var(--surface-color);
+    box-shadow: var(--shadow-soft);
   }
 
   /* 设置标签页样式 */
   .settings-tabs {
-    display: flex;
     flex: 1;
+    min-height: 0;
     overflow: hidden;
   }
 
@@ -843,20 +846,16 @@
     overflow: hidden;
   }
 
-  /* 底部固定操作栏 */
+  /* 底部操作栏 - 常规 flex 子项 */
   .action-footer {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    background-color: #f3f4f6; /* 与主容器背景色一致 */
-    padding: 1rem;
-    border-top: 1px solid #ebeef5;
-    z-index: 10;
-  }
-
-  .dark .action-footer {
-    background-color: #111827; /* dark:bg-gray-900 */
-    border-top: 1px solid #374151;
+    flex-shrink: 0;
+    height: 64px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 0 1.5rem;
+    margin: 0 -1.5rem;
+    background: var(--surface-color);
+    border-top: 1px solid var(--border-color-light);
   }
 </style>

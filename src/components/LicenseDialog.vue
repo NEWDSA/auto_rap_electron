@@ -1,6 +1,6 @@
 <template>
-  <div v-if="showDialog" :class="containerClass">
-    <div :class="dialogClass">
+  <div v-if="showDialog" :class="containerClass" :style="{ zIndex: 'var(--z-modal)' }">
+    <div :class="dialogClass" style="background: var(--el-bg-color-overlay)">
       <div class="text-center mb-6">
         <div class="license-icon mb-4">
           <svg width="48" height="48" fill="currentColor" viewBox="0 0 20 20" class="text-red-500">
@@ -11,27 +11,40 @@
             />
           </svg>
         </div>
-        <h2 class="text-2xl font-bold text-gray-800 mb-2">需要许可证授权</h2>
-        <p class="text-gray-600 text-sm mb-4">
+        <h2 class="text-2xl font-bold mb-2" style="color: var(--text-color)">需要许可证授权</h2>
+        <p class="text-sm mb-4" style="color: var(--text-color-secondary)">
           此应用需要有效的许可证才能使用，请输入您的许可证密钥。
         </p>
-        <div v-if="displayError" class="text-red-600 mb-4 p-3 bg-red-50 rounded-md">
+        <div
+          v-if="displayError"
+          class="mb-4 p-3 rounded-md"
+          style="color: var(--el-color-danger); background: var(--el-color-danger-light-9)"
+        >
           <p class="font-medium">{{ displayError }}</p>
         </div>
       </div>
 
       <form class="space-y-4" @submit.prevent="activateLicense">
         <div>
-          <label class="block text-sm font-medium text-gray-700 mb-2"> 许可证密钥 * </label>
+          <label class="block text-sm font-medium mb-2" style="color: var(--text-color)">
+            许可证密钥 *
+          </label>
           <input
             v-model="licenseKey"
             type="text"
             placeholder="AR01-2025-PRO1-XXXX-XXXX"
-            class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+            class="w-full px-3 py-2 border rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+            style="
+              background: var(--el-fill-color-blank);
+              border-color: var(--el-border-color);
+              color: var(--text-color);
+            "
             :disabled="loading"
             required
           />
-          <p class="text-xs text-gray-500 mt-1">请联系管理员获取许可证密钥</p>
+          <p class="text-xs mt-1" style="color: var(--text-color-secondary)">
+            请联系管理员获取许可证密钥
+          </p>
         </div>
 
         <div class="flex space-x-3">
@@ -45,9 +58,9 @@
           </button>
         </div>
 
-        <div class="mt-6 text-center text-sm text-gray-600">
+        <div class="mt-6 text-center text-sm" style="color: var(--text-color-secondary)">
           <p>需要获取许可证？</p>
-          <p class="text-blue-600">请联系管理员获取授权</p>
+          <p style="color: var(--el-color-primary)">请联系管理员获取授权</p>
         </div>
       </form>
     </div>
@@ -90,9 +103,9 @@
 
   const dialogClass = computed(() => {
     if (props.isFullscreen) {
-      return 'bg-white rounded-lg p-8 max-w-lg w-full mx-4 shadow-2xl'
+      return 'rounded-lg p-8 max-w-lg w-full mx-4 shadow-2xl'
     }
-    return 'bg-white rounded-lg p-6 max-w-md w-full mx-4'
+    return 'rounded-lg p-6 max-w-md w-full mx-4'
   })
 
   // 显示的错误信息（优先显示传入的错误）

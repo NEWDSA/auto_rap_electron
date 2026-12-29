@@ -55,9 +55,9 @@
           <span>输入延迟(ms)：</span>
           <el-input-number
             v-model="node.properties.typingDelay"
-            :min="50"
+            :min="0"
             :max="1000"
-            :step="50"
+            :step="5"
             @change="handleChange"
           />
         </div>
@@ -139,8 +139,8 @@
     if (!props.node.properties.simulateTyping) {
       props.node.properties.simulateTyping = true
     }
-    if (!props.node.properties.typingDelay) {
-      props.node.properties.typingDelay = 100
+    if (props.node.properties.typingDelay === undefined) {
+      props.node.properties.typingDelay = 10
     }
     if (!props.node.properties.waitAfterInput) {
       props.node.properties.waitAfterInput = false

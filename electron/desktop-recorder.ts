@@ -15,7 +15,7 @@ import {
   toElectronAccelerator,
   type ParsedStopHotkey
 } from './recorder-hotkey'
-import { locateElementAt, type UiaLocator } from './uia-bridge'
+import type { UiaLocator } from './uia-bridge'
 import { applyRedCrosshairCursor, restoreSystemCursor } from './system-cursor'
 
 type UiohookModule = typeof import('uiohook-napi')
@@ -192,6 +192,7 @@ export class DesktopRecorderService {
   private recordingStartTime = 0
   private pausedAt = 0
   private pausedTotalMs = 0
+  private pausedIntervals: Array<{ start: number; end: number }> = []
 
   private countdownTimer: ReturnType<typeof setTimeout> | null = null
   private countdownResolve: (() => void) | null = null
@@ -204,6 +205,7 @@ export class DesktopRecorderService {
 
   private textBuffer = ''
   private textStartTime = 0
+  private textEndTime = 0
   private textFlushTimer: ReturnType<typeof setTimeout> | null = null
 
   private pendingClick: PendingClick | null = null
@@ -463,6 +465,7 @@ export class DesktopRecorderService {
     this.flushText()
     this.isPaused = true
     this.pausedAt = Date.now()
+    this.pausedIntervals.push({ start: this.pausedAt, end: 0 })
     this.clearTextTimer()
     this.emitStatus()
     return { success: true, data: { phase: this.getPhase() } }
@@ -473,7 +476,12 @@ export class DesktopRecorderService {
     if (!this.isRecording || !this.isPaused) {
       return { success: false, error: '当前录制未暂停' }
     }
-    this.pausedTotalMs += Date.now() - this.pausedAt
+    const resumedAt = Date.now()
+    this.pausedTotalMs += resumedAt - this.pausedAt
+    const lastPaused = this.pausedIntervals[this.pausedIntervals.length - 1]
+    if (lastPaused && lastPaused.end === 0) {
+      lastPaused.end = resumedAt
+    }
     this.pausedAt = 0
     this.isPaused = false
     this.suppressCapture = false
@@ -659,6 +667,13 @@ export class DesktopRecorderService {
     this.flushPendingWheel()
     this.flushText()
 
+    if (this.isPaused) {
+      const lastPaused = this.pausedIntervals[this.pausedIntervals.length - 1]
+      if (lastPaused && lastPaused.end === 0) {
+        lastPaused.end = Date.now()
+      }
+    }
+
     this.isRecording = false
     this.isPaused = false
     this.currentCountdown = 0
@@ -671,7 +686,12 @@ export class DesktopRecorderService {
       console.warn('停止全局键鼠监听失败:', error)
     }
 
-    const actions = this.actions.slice()
+    // 时间戳换算为「相对录制开始、且不含暂停时段」的有效时间，
+    // 便于生成流程时用相邻动作差值还原用户操作节奏，同时不会把暂停时长录进去
+    const actions = this.actions.map(action => ({
+      ...action,
+      timestamp: this.toActiveTimestamp(action.timestamp)
+    }))
     this.suppressCapture = false
 
     // 先通知完成（界面据此进入完成态），再广播 idle 状态
@@ -717,8 +737,10 @@ export class DesktopRecorderService {
     this.recordingStartTime = 0
     this.pausedAt = 0
     this.pausedTotalMs = 0
+    this.pausedIntervals = []
     this.textBuffer = ''
     this.textStartTime = 0
+    this.textEndTime = 0
     this.capsLockOn = false
     this.suppressCapture = false
     this.clearTextTimer()
@@ -1243,33 +1265,6 @@ export class DesktopRecorderService {
       pending.timestamp
     )
     this.pushAction(action)
-    // 异步反查 UIA 控件，结果回填到动作 data，不阻塞录制流程
-    this.enrichActionWithUia(action, pending.x, pending.y)
-  }
-
-  /**
-   * 异步为动作附加 UIA locator。
-   * UIA 反查耗时不确定（典型 50~300ms），用 fire-and-forget 方式：
-   *   - 反查完成后直接修改 action.data，并广播 action-captured 给渲染层
-   *   - 如果录制已停止或动作已被清理，直接丢弃结果
-   */
-  private enrichActionWithUia(action: DesktopRecordAction, physicalX: number, physicalY: number): void {
-    console.log('[DesktopRecorder] enrichActionWithUia 被调用:', physicalX, physicalY)
-    void (async () => {
-      try {
-        // UIA 调用是异步 COM（动态 import ESM），直接 await
-        const locator = await locateElementAt(physicalX, physicalY)
-        console.log('[DesktopRecorder] UIA 反查结果:', locator ? '找到控件' : 'null')
-        if (!locator) return
-        // 仅在动作尚未被消费前回填；动作已 push 进 actions 数组，直接修改即可
-        action.data.uiaLocator = locator
-        action.data.hasUiaLocator = true
-        this.sendToRenderer('recorder:action-uia-updated', action)
-      } catch (error) {
-        // UIA 反查失败不影响录制，静默降级
-        console.debug('[DesktopRecorder] UIA 反查失败，保留纯坐标:', error)
-      }
-    })()
   }
 
   private handleWheel(event: UiohookWheelEvent): void {
@@ -1483,9 +1478,11 @@ export class DesktopRecorderService {
   // ==================== 文本缓冲 ====================
 
   private appendText(char: string): void {
+    const now = Date.now()
     if (!this.textBuffer) {
-      this.textStartTime = Date.now()
+      this.textStartTime = now
     }
+    this.textEndTime = now
     this.textBuffer += char
     this.clearTextTimer()
     this.textFlushTimer = setTimeout(() => {
@@ -1507,9 +1504,24 @@ export class DesktopRecorderService {
     this.clearTextTimer()
     if (!this.textBuffer) return
     const text = this.textBuffer
-    const timestamp = this.textStartTime || Date.now()
+    const timestamp = this.textEndTime || this.textStartTime || Date.now()
     this.textBuffer = ''
     this.textStartTime = 0
+    this.textEndTime = 0
     this.pushAction(this.createAction('desktop-type', { text }, timestamp))
+  }
+
+  /**
+   * 将绝对时间戳换算为相对录制开始的有效时间（剔除暂停区间），
+   * 用于按录制时的操作间隔生成回放延迟。
+   */
+  private toActiveTimestamp(timestamp: number): number {
+    let pausedBefore = 0
+    for (const interval of this.pausedIntervals) {
+      if (timestamp <= interval.start) break
+      const end = interval.end > 0 ? Math.min(interval.end, timestamp) : timestamp
+      pausedBefore += Math.max(0, end - interval.start)
+    }
+    return Math.max(0, timestamp - this.recordingStartTime - pausedBefore)
   }
 }

@@ -249,7 +249,26 @@ export interface NodeProperties {
   outputFormat?: string
   outputDir?: string
   outputPath?: string
-  overwrite?: boolean
+  /** video-convert 使用 boolean；download-file 使用 'rename' | 'overwrite' | 'skip' */
+  overwrite?: boolean | 'rename' | 'overwrite' | 'skip'
+
+  // 获取图片地址节点属性（collect-images，对齐影刀「获取相似元素列表」）
+  /** 图片地址提取属性：auto 自动识别 src/data-src/background-image，其余为指定属性（复用 selector / outputVariable / timeout） */
+  attr?: 'auto' | 'src' | 'data-src' | 'background-image'
+  /** 相对地址补全基准 URL，留空默认使用当前页 URL */
+  baseUrl?: string
+  /** 是否对采集到的图片地址去重 */
+  dedupe?: boolean
+
+  // 下载文件节点属性（download-file，对齐影刀「下载文件」）
+  /** 下载方式：url 直接下载链接，click 点击元素触发浏览器下载（复用 url / selector / fileName / clickTimeout / outputVariable） */
+  downloadMode?: 'url' | 'click'
+  /** 保存目录（必填） */
+  saveDir?: string
+  /** 是否等待下载完成 */
+  waitComplete?: boolean
+  /** 是否复用当前浏览器会话（Cookie/登录态） */
+  reuseSession?: boolean
 
   // 邮件相关属性
   host?: string
@@ -282,7 +301,7 @@ export interface NodeProperties {
 
 export interface FlowNode {
   id: string
-  type: 'start' | 'end' | 'browser' | 'click' | 'input' | 'extract' | 'keyboard' | 'mouse' | 'wait' | 'screenshot' | 'switch' | 'loop' | 'scroll' | 'export' | 'captcha' | 'power' | 'fileReader' | 'voice' | 'video-download' | 'video-convert' | 'email' | 'desktop' | 'llm'
+  type: 'start' | 'end' | 'browser' | 'click' | 'input' | 'extract' | 'keyboard' | 'mouse' | 'wait' | 'screenshot' | 'switch' | 'loop' | 'scroll' | 'export' | 'captcha' | 'power' | 'fileReader' | 'voice' | 'video-download' | 'video-convert' | 'email' | 'desktop' | 'llm' | 'collect-images' | 'download-file'
   x: number
   y: number
   text: string

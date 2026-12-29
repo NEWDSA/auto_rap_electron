@@ -197,6 +197,9 @@ export class IntelligentRecorder {
       sortedActions.map(a => a.type)
     )
 
+    // 桌面操作按录制时的实际操作间隔生成「执行前等待」，回放时还原原始节奏
+    let lastDesktopActionTimestamp: number | null = null
+
     // 添加动作节点
     for (const action of sortedActions) {
       yPosition += 100
@@ -223,18 +226,30 @@ export class IntelligentRecorder {
         case RecordActionType.EXTRACT:
           node = this.createExtractNode(action, xPosition, yPosition)
           break
-        case RecordActionType.DESKTOP_CLICK:
-          node = this.createDesktopClickNode(action, xPosition, yPosition)
+        case RecordActionType.DESKTOP_CLICK: {
+          const delay = this.getRecordedDesktopDelay(action.timestamp, lastDesktopActionTimestamp)
+          lastDesktopActionTimestamp = action.timestamp
+          node = this.createDesktopClickNode(action, xPosition, yPosition, delay)
           break
-        case RecordActionType.DESKTOP_TYPE:
-          node = this.createDesktopTypeNode(action, xPosition, yPosition)
+        }
+        case RecordActionType.DESKTOP_TYPE: {
+          const delay = this.getRecordedDesktopDelay(action.timestamp, lastDesktopActionTimestamp)
+          lastDesktopActionTimestamp = action.timestamp
+          node = this.createDesktopTypeNode(action, xPosition, yPosition, delay)
           break
-        case RecordActionType.DESKTOP_KEY:
-          node = this.createDesktopKeyNode(action, xPosition, yPosition)
+        }
+        case RecordActionType.DESKTOP_KEY: {
+          const delay = this.getRecordedDesktopDelay(action.timestamp, lastDesktopActionTimestamp)
+          lastDesktopActionTimestamp = action.timestamp
+          node = this.createDesktopKeyNode(action, xPosition, yPosition, delay)
           break
-        case RecordActionType.DESKTOP_SCROLL:
-          node = this.createDesktopScrollNode(action, xPosition, yPosition)
+        }
+        case RecordActionType.DESKTOP_SCROLL: {
+          const delay = this.getRecordedDesktopDelay(action.timestamp, lastDesktopActionTimestamp)
+          lastDesktopActionTimestamp = action.timestamp
+          node = this.createDesktopScrollNode(action, xPosition, yPosition, delay)
           break
+        }
       }
 
       if (node) {
@@ -379,7 +394,7 @@ export class IntelligentRecorder {
         text: inputText, // 保留完整输入文本作为属性
         clearFirst: true,
         simulateTyping: true,
-        typingDelay: 50,
+        typingDelay: 10,
         waitAfterInput: false,
         waitTimeout: 10000,
       },
@@ -441,7 +456,7 @@ export class IntelligentRecorder {
         mouseActionType: 'scrollToPosition',
         x: scrollX,
         y: scrollY,
-        smooth: true,
+        smooth: false,
         waitForScroll: true,
         timeout: 30,
       },
@@ -494,15 +509,35 @@ export class IntelligentRecorder {
         extractType: 'text',
         variableName: `extractedData_${Date.now()}`,
         waitForVisible: true,
-        timeout: 5000,
+        timeout: 10,
       },
     }
   }
 
   /**
+   * 计算相邻桌面操作之间的录制间隔（毫秒），作为节点的执行前等待。
+   * - 第一个桌面动作不加等待；
+   * - 上限 10 秒，避免录制中意外长时间停顿导致回放卡住。
+   */
+  private getRecordedDesktopDelay(
+    timestamp: number,
+    previousTimestamp: number | null
+  ): number {
+    if (previousTimestamp === null) return 0
+    const interval = Math.round(Number(timestamp) - Number(previousTimestamp))
+    if (!Number.isFinite(interval) || interval <= 0) return 0
+    return Math.min(interval, 10000)
+  }
+
+  /**
    * 创建桌面点击节点
    */
-  private createDesktopClickNode(action: RecordAction, x: number, y: number): FlowNode {
+  private createDesktopClickNode(
+    action: RecordAction,
+    x: number,
+    y: number,
+    delay = 0
+  ): FlowNode {
     const data = action.data || {}
     const button = data.button || 'left'
     const clickCount = Math.max(1, Number(data.clickCount) || 1)
@@ -550,7 +585,7 @@ export class IntelligentRecorder {
         logicalY: data.logicalY,
         button,
         clickCount,
-        delay: 100,
+        delay,
         // UIA locator 字段（回放时优先使用）
         uiaControlType: uiaLocator?.controlType,
         uiaName: uiaLocator?.name,
@@ -595,7 +630,12 @@ export class IntelligentRecorder {
   /**
    * 创建桌面文本输入节点
    */
-  private createDesktopTypeNode(action: RecordAction, x: number, y: number): FlowNode {
+  private createDesktopTypeNode(
+    action: RecordAction,
+    x: number,
+    y: number,
+    delay = 0
+  ): FlowNode {
     const text = String(action.data?.text ?? '')
     const displayText = text.length > 12 ? text.substring(0, 12) + '...' : text
 
@@ -611,7 +651,7 @@ export class IntelligentRecorder {
         actionType: 'type',
         text,
         typingDelay: 20,
-        delay: 0,
+        delay,
       },
     }
   }
@@ -619,7 +659,12 @@ export class IntelligentRecorder {
   /**
    * 创建桌面按键节点
    */
-  private createDesktopKeyNode(action: RecordAction, x: number, y: number): FlowNode {
+  private createDesktopKeyNode(
+    action: RecordAction,
+    x: number,
+    y: number,
+    delay = 0
+  ): FlowNode {
     const key = action.data?.key || ''
     const modifiers: string[] = Array.isArray(action.data?.modifiers)
       ? action.data.modifiers
@@ -637,7 +682,7 @@ export class IntelligentRecorder {
         actionType: 'key',
         key,
         modifiers,
-        delay: 50,
+        delay,
       },
     }
   }
@@ -645,7 +690,12 @@ export class IntelligentRecorder {
   /**
    * 创建桌面滚轮节点
    */
-  private createDesktopScrollNode(action: RecordAction, x: number, y: number): FlowNode {
+  private createDesktopScrollNode(
+    action: RecordAction,
+    x: number,
+    y: number,
+    delay = 0
+  ): FlowNode {
     const data = action.data || {}
     const delta = Number(data.delta) || 0
     const orientation = data.orientation === 'horizontal' ? 'horizontal' : 'vertical'
@@ -687,7 +737,7 @@ export class IntelligentRecorder {
         dpiScale: data.dpiScale,
         logicalX: data.logicalX,
         logicalY: data.logicalY,
-        delay: 0,
+        delay,
       },
     }
   }

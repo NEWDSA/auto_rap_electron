@@ -3,7 +3,7 @@
     <!-- 顶部工具栏 -->
     <div class="designer-topbar">
       <div class="absolute inset-0 designer-topbar-grid"></div>
-      <div class="relative flex items-center justify-between w-full gap-3">
+      <div class="relative flex items-center justify-between w-full gap-3 designer-topbar__inner">
         <div class="flex items-center gap-3 min-w-0">
           <div class="designer-title">
             <div class="designer-title__label">流程设计</div>
@@ -76,13 +76,21 @@
     <!-- 主要内容区域 -->
     <div class="flex relative flex-1 designer-body">
       <!-- 左侧工具箱 -->
-      <div 
+      <div
         class="left-toolbox"
-        :class="{ 'w-48': !toolsPanelCollapsed, 'w-12': toolsPanelCollapsed }"
+        :class="{
+          'w-48': !toolsPanelCollapsed,
+          'w-12': toolsPanelCollapsed,
+          'left-toolbox--collapsed': toolsPanelCollapsed,
+        }"
       >
         <div class="toolbox-header">
           <span v-show="!toolsPanelCollapsed" class="text-sm">组件面板</span>
-          <el-button link @click="toolsPanelCollapsed = !toolsPanelCollapsed">
+          <el-button
+            link
+            :title="toolsPanelCollapsed ? '展开组件面板' : '收起组件面板'"
+            @click="toolsPanelCollapsed = !toolsPanelCollapsed"
+          >
             <el-icon>
               <component :is="toolsPanelCollapsed ? 'ArrowRight' : 'ArrowLeft'" />
             </el-icon>
@@ -213,7 +221,7 @@
       <!-- 右侧属性面板 -->
       <div
         class="properties-panel"
-        :class="{ 'w-[400px]': !propertiesPanelCollapsed, 'w-0': propertiesPanelCollapsed }"
+        :class="[rightPanelWidthClass, { 'properties-panel--collapsed': propertiesPanelCollapsed }]"
       >
         <div class="panel-header">
           <div class="panel-header__left">
@@ -228,7 +236,11 @@
             </div>
           </div>
           <div class="panel-header__right">
-            <el-button link @click="propertiesPanelCollapsed = !propertiesPanelCollapsed">
+            <el-button
+              link
+              :title="propertiesPanelCollapsed ? '展开属性面板' : '收起属性面板'"
+              @click="propertiesPanelCollapsed = !propertiesPanelCollapsed"
+            >
               <el-icon><component :is="propertiesPanelCollapsed ? 'ArrowLeft' : 'ArrowRight'" /></el-icon>
             </el-button>
             <el-button v-if="selectedNode" link @click="selectedNode = null">
@@ -300,7 +312,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed, markRaw, nextTick } from 'vue'
+import { ref, onMounted, onUnmounted, computed, markRaw, nextTick, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import LogicFlow, { 
   RectNode,
@@ -354,6 +366,8 @@ import EmailConfig from '@/components/node-configs/EmailConfig.vue'
 import VideoDownloadConfig from '@/components/node-configs/VideoDownloadConfig.vue'
 import VideoConvertConfig from '@/components/node-configs/VideoConvertConfig.vue'
 import LLMConfig from '@/components/node-configs/LLMConfig.vue'
+import CollectImagesConfig from '@/components/node-configs/CollectImagesConfig.vue'
+import DownloadFileConfig from '@/components/node-configs/DownloadFileConfig.vue'
 
 // 导入智能录制组件
 import IntelligentRecorder from '@/components/recorder/IntelligentRecorder.vue'
@@ -397,8 +411,34 @@ const nodeContextMenu = ref<{
   node: FlowNode | null
 }>({ visible: false, x: 0, y: 0, node: null })
 const lf = ref<InstanceType<typeof LogicFlow> | null>(null)
-const toolsPanelCollapsed = ref(false)
+// 双档窗口布局：<1200px 进入紧凑档，默认折叠工具箱、属性面板取 260px
+const compactMediaQuery = window.matchMedia('(max-width: 1199px)')
+const isCompact = ref(compactMediaQuery.matches)
+const toolsPanelCollapsed = ref(isCompact.value)
 const propertiesPanelCollapsed = ref(false)
+
+const rightPanelWidthClass = computed(() => {
+  if (propertiesPanelCollapsed.value) return 'w-9'
+  return isCompact.value ? 'w-[260px]' : 'w-[320px]'
+})
+
+const handleCompactChange = (event: MediaQueryListEvent) => {
+  isCompact.value = event.matches
+  toolsPanelCollapsed.value = event.matches
+  propertiesPanelCollapsed.value = false
+}
+
+// 紧凑档双面板互斥展开，保证画布宽度不低于 500px
+watch(toolsPanelCollapsed, collapsed => {
+  if (isCompact.value && !collapsed) {
+    propertiesPanelCollapsed.value = true
+  }
+})
+watch(propertiesPanelCollapsed, collapsed => {
+  if (isCompact.value && !collapsed) {
+    toolsPanelCollapsed.value = true
+  }
+})
 const isRunning = ref(false)
 const statusText = ref('')
 const showRecorder = ref(false)
@@ -435,6 +475,8 @@ const basicNodes: NodeConfig[] = [
   { type: 'video-download', name: '视频下载', icon: 'Download' },
   { type: 'video-convert', name: '视频转换', icon: 'RefreshRight' },
   { type: 'llm', name: '大模型处理', icon: 'MagicStick' },
+  { type: 'collect-images', name: '获取图片地址', icon: 'Picture' },
+  { type: 'download-file', name: '下载文件', icon: 'Download' },
   { type: 'end', name: '结束', icon: 'VideoPause' }
 ]
 
@@ -482,7 +524,9 @@ const nodeConfigComponent = computed(() => {
     email: EmailConfig,
     'video-download': VideoDownloadConfig,
     'video-convert': VideoConvertConfig,
-    llm: LLMConfig
+    llm: LLMConfig,
+    'collect-images': CollectImagesConfig,
+    'download-file': DownloadFileConfig
   } as const
 
   const component = componentMap[selectedNode.value.type as keyof typeof componentMap]
@@ -1290,6 +1334,29 @@ const handleDrop = (event: DragEvent) => {
         outputVariable: 'llm_result',
         outputFormat: 'text',
         syncLastExtract: true
+      } : {}),
+      // 获取图片地址节点的默认属性
+      ...(dragNode.type === 'collect-images' ? {
+        selector: '',
+        attr: 'auto',
+        baseUrl: '',
+        dedupe: true,
+        outputVariable: 'imageUrls',
+        timeout: 30
+      } : {}),
+      // 下载文件节点的默认属性
+      ...(dragNode.type === 'download-file' ? {
+        downloadMode: 'url',
+        url: '',
+        selector: '',
+        saveDir: '',
+        fileName: '',
+        overwrite: 'rename',
+        waitComplete: true,
+        timeout: 300,
+        clickTimeout: 30,
+        reuseSession: true,
+        outputVariable: 'downloadPath'
       } : {})
     }
   }
@@ -1585,18 +1652,26 @@ const handleNodePropertyChange = (key?: string) => {
     ...selectedNode.value.properties
   })
 
-  // 如果是名称变更，或者视频下载进度变更，更新节点文本
-  const isVideoDownload = selectedNode.value.type === 'video-download'
-  if (key === 'name' || key === 'properties' || isVideoDownload) {
-    const name = selectedNode.value.properties.name || (isVideoDownload ? '视频下载' : '')
+  // 如果是名称变更，或者下载类节点进度变更，更新节点文本
+  const isProgressDownload =
+    selectedNode.value.type === 'video-download' ||
+    selectedNode.value.type === 'download-file'
+  if (key === 'name' || key === 'properties' || isProgressDownload) {
+    const defaultName =
+      selectedNode.value.type === 'video-download'
+        ? '视频下载'
+        : selectedNode.value.type === 'download-file'
+          ? '下载文件'
+          : ''
+    const name = selectedNode.value.properties.name || defaultName
     const progress = selectedNode.value.properties.progress
-    
+
     let newText = name
-    if (isVideoDownload && progress !== undefined && progress > 0 && progress < 100) {
+    if (isProgressDownload && progress !== undefined && progress > 0 && progress < 100) {
       const baseName = name.split('(')[0].trim()
       newText = `${baseName} (${Math.floor(progress)}%)`
     }
-    
+
     lf.value.updateText(selectedNode.value.id, newText)
   }
 }
@@ -1799,6 +1874,7 @@ const handleFitView = () => {
 
 // 生命周期钩子
 onMounted(async () => {
+  compactMediaQuery.addEventListener('change', handleCompactChange)
   await nextTick();
   await initLogicFlow();
   
@@ -1834,10 +1910,13 @@ onMounted(async () => {
            status
          })
          
-         // 更新节点文本显示进度
-         const originalName = nodeModel.properties.name || '视频下载'
-         const baseName = originalName.split('(')[0].trim()
-         const newText = progress >= 100 ? baseName : `${baseName} (${Math.floor(progress)}%)`
+        // 更新节点文本显示进度
+        const nodeType = nodeModel.properties.nodeType || (nodeModel as any).type
+        const defaultName =
+          nodeType === 'download-file' ? '下载文件' : '视频下载'
+        const originalName = nodeModel.properties.name || defaultName
+        const baseName = originalName.split('(')[0].trim()
+        const newText = progress >= 100 ? baseName : `${baseName} (${Math.floor(progress)}%)`
          
          lf.value.updateText(nodeId, newText)
        }
@@ -1846,6 +1925,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  compactMediaQuery.removeEventListener('change', handleCompactChange)
   // 清理状态
   isDragging.value = false
   highlightDots.value = []
@@ -1999,12 +2079,17 @@ const loadFlowFromDatabase = async (id: number) => {
 }
 
 .designer-topbar {
-  @apply p-2 flex items-center space-x-2 border-b relative z-10;
+  @apply p-2 flex items-center space-x-2 border-b relative;
+  z-index: var(--z-header);
   background: linear-gradient(180deg, var(--surface-color), rgba(255, 255, 255, 0.55));
   border-bottom: 1px solid var(--border-color-light);
   backdrop-filter: blur(12px);
   height: 56px;
   overflow: hidden;
+}
+
+.designer-topbar__inner {
+  flex-wrap: nowrap;
 }
 
 .designer-title {
@@ -2017,6 +2102,8 @@ const loadFlowFromDatabase = async (id: number) => {
   font-weight: 700;
   color: var(--text-color);
   letter-spacing: 0.2px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .designer-title__hint {
@@ -2058,7 +2145,7 @@ const loadFlowFromDatabase = async (id: number) => {
 
 .designer-body {
   min-height: 0;
-  overflow: hidden;
+  overflow-x: auto;
 }
 
 .designer-container {
@@ -2173,9 +2260,15 @@ const loadFlowFromDatabase = async (id: number) => {
   }
 }
 
+.left-toolbox--collapsed .toolbox-header {
+  justify-content: center;
+  padding: 10px 0;
+}
+
 /* 右侧属性面板 */
 .properties-panel {
-  @apply border-l flex flex-col shadow-2xl relative z-20 overflow-hidden;
+  @apply border-l flex flex-col shadow-2xl relative overflow-hidden;
+  z-index: var(--z-panel);
   background: var(--surface-color);
   border-left: 1px solid var(--border-color-light);
   backdrop-filter: blur(16px);
@@ -2193,6 +2286,22 @@ const loadFlowFromDatabase = async (id: number) => {
     @apply flex-1 overflow-y-auto;
     min-height: 0;
   }
+}
+
+.properties-panel--collapsed .panel-header {
+  justify-content: center;
+  padding: 10px 0;
+}
+
+.properties-panel--collapsed .panel-header__left,
+.properties-panel--collapsed .panel-content,
+.properties-panel--collapsed .panel-empty {
+  display: none;
+}
+
+.properties-panel--collapsed .panel-header__right {
+  width: 100%;
+  justify-content: center;
 }
 
 .panel-header__left {
@@ -2281,8 +2390,9 @@ const loadFlowFromDatabase = async (id: number) => {
 .designer-canvas {
   @apply flex-1 relative;
   min-height: 0;
+  min-width: 500px;
   overflow: hidden;
-  
+
   .canvas-container {
     @apply w-full h-full;
     border-radius: 16px;
@@ -2292,12 +2402,17 @@ const loadFlowFromDatabase = async (id: number) => {
   }
 }
 
+/* 隐藏 LogicFlow 浮动工具条，保留顶栏为唯一入口 */
+:deep(.designer-canvas .lf-control) {
+  display: none;
+}
+
 @media (max-width: 1100px) {
   .designer-title__hint {
     display: none;
   }
   .designer-name {
-    width: 180px;
+    width: 140px;
   }
 }
 
@@ -2336,7 +2451,7 @@ const loadFlowFromDatabase = async (id: number) => {
 /* 节点右键菜单 */
 .node-context-menu {
   position: absolute;
-  z-index: 50;
+  z-index: var(--z-context-menu);
   min-width: 150px;
   padding: 6px;
   border-radius: 10px;
